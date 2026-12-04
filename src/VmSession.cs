@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Windows.Forms;
 
@@ -18,6 +19,8 @@ namespace Falconea.ViridianManager
     /// then (the guest is starting, or rebooting) the basic console is shown, and the session switches
     /// over once the guest is ready, as vmconnect does. A connection that drops while the VM keeps
     /// running is opened again a few times, unless it was closed on purpose or another one took over.
+    /// Whether the VM is still running is taken from a refresh made after the drop, never from the one
+    /// before it: a VM that is saving or shutting down drops its console just before its state says so.
     /// </remarks>
     public sealed class VmSession : Panel
     {
@@ -43,7 +46,6 @@ namespace Falconea.ViridianManager
         private readonly Label overlayText;
         private readonly Button overlayButton;
         private readonly Timer resizeTimer;
-        private readonly Timer reconnectTimer;
         private readonly ToolTip tips = new ToolTip();
         private RdpHost rdp;
         private Size remoteSize = Size.Empty;
@@ -58,6 +60,11 @@ namespace Falconea.ViridianManager
         private bool fullScreen;
         private bool userDisconnected;      // the connection was closed on purpose: don't reopen it
         private int reconnectAttempts;
+        private DateTime? reconnectAt;      // a dropped connection: reopen it at the first refresh after this that finds the VM running
+
+        // RDP controls whose connection attempt was abandoned while it was still under way, kept
+        // (hidden) until the attempt ends on its own; see Discard.
+        private static readonly List<RdpHost> Discarded = new List<RdpHost>();
 
         public event EventHandler StateChanged;
         public event EventHandler CloseRequested;
@@ -95,7 +102,7 @@ namespace Falconea.ViridianManager
                     case SessionState.Connecting: return "connecting…";
                     case SessionState.Connected:
                         return enhancedConnection ? "connected (enhanced)" : enhanced ? "connected (basic)" : "connected";
-                    case SessionState.Disconnected: return reconnectTimer.Enabled ? "reconnecting…" : "disconnected";
+                    case SessionState.Disconnected: return reconnectAt.HasValue ? "reconnecting…" : "disconnected";
                     default: return vm.IsLive ? "not connected" : vm.StateText.ToLowerInvariant();
                 }
             }
@@ -224,12 +231,6 @@ namespace Falconea.ViridianManager
 
             resizeTimer = new Timer { Interval = 600 };
             resizeTimer.Tick += delegate { resizeTimer.Stop(); PushEnhancedResolution(); };
-            reconnectTimer = new Timer();
-            reconnectTimer.Tick += delegate
-            {
-                reconnectTimer.Stop();
-                if (State == SessionState.Disconnected && vm.IsLive) Open();
-            };
 
             SetState(SessionState.Idle, vm.IsLive ? "Not connected." : StoppedText());
         }
@@ -237,7 +238,9 @@ namespace Falconea.ViridianManager
         /// <summary>
         /// Takes the VM's latest state from the refresh. A VM that stops loses its console and offers Start;
         /// one that comes back while on screen is connected again. A basic console showing while an
-        /// enhanced session is asked for switches over once the guest offers one.
+        /// enhanced session is asked for switches over once the guest offers one. A dropped connection
+        /// waiting to be reopened is reopened here, once its delay is over, when the VM runs and nothing
+        /// is being done to it (a save, a reset or a checkpoint being applied drops the console too).
         /// </summary>
         public void UpdateVm(VmInfo latest)
         {
@@ -262,6 +265,11 @@ namespace Falconea.ViridianManager
                 SetState(SessionState.Idle, StoppedText());
             }
             else if (vm.IsLive && State == SessionState.Connected && !enhancedConnection && WantsEnhancedNow)
+            {
+                Open();
+            }
+            else if (reconnectAt.HasValue && State == SessionState.Disconnected && DateTime.UtcNow >= reconnectAt.Value
+                     && vm.IsRunning && !busy)
             {
                 Open();
             }
@@ -345,6 +353,11 @@ namespace Falconea.ViridianManager
                 Optional(delegate { adv.DisplayConnectionBar = true; });
                 Optional(delegate { adv.ConnectionBarShowMinimizeButton = false; });
 
+                // A console comes up in seconds; one that doesn't is given up on sooner than the
+                // control's default two minutes, so an abandoned attempt (see Discard) ends soon.
+                Optional(delegate { adv.singleConnectionTimeout = 20; });
+                Optional(delegate { adv.overallConnectionTimeout = 30; });
+
                 // Authenticate to the host with the current Windows identity without delegating credentials.
                 object disable = true;
                 rdp.ExtendedSettings.set_Property("DisableCredentialsDelegation", ref disable);
@@ -378,7 +391,7 @@ namespace Falconea.ViridianManager
         {
             if (rdp == null) return;
             userDisconnected = true;
-            reconnectTimer.Stop();
+            reconnectAt = null;
             try
             {
                 dynamic c = rdp.Rdp;
@@ -426,7 +439,7 @@ namespace Falconea.ViridianManager
 
             // An enhanced session that never came up (the guest wasn't ready after all): show the basic
             // console instead, at once. The enhanced one is tried again when Hyper-V next says it's offered.
-            if (!wasConnected && enhancedConnection && !userDisconnected && vm.IsLive)
+            if (!wasConnected && enhancedConnection && !userDisconnected && vm.IsRunning && !busy)
             {
                 enhancedFailed = true;
                 SetState(SessionState.Connecting, "The enhanced session didn't start. Connecting to the basic console…");
@@ -439,9 +452,8 @@ namespace Falconea.ViridianManager
             {
                 int delay = ReconnectDelays[reconnectAttempts];
                 reconnectAttempts++;
-                reconnectTimer.Interval = delay * 1000;
-                reconnectTimer.Start();   // before SetState, so the status reads "reconnecting"
-                SetState(SessionState.Disconnected, text + "\n\nReconnecting in " + delay + " s…");
+                reconnectAt = DateTime.UtcNow.AddSeconds(delay);   // before SetState, so the status reads "reconnecting"
+                SetState(SessionState.Disconnected, text + "\n\nReconnecting when " + vm.Name + " is running…");
             }
             else
             {
@@ -548,7 +560,7 @@ namespace Falconea.ViridianManager
             overlayButton.Text = state == SessionState.Connecting ? "Cancel"
                 : !vm.IsLive ? "Start"
                 : state == SessionState.Idle ? "Connect"
-                : reconnectTimer.Enabled ? "Reconnect now"
+                : reconnectAt.HasValue ? "Reconnect now"
                 : "Reconnect";
             overlay.Visible = showOverlay;
             if (showOverlay) overlay.BringToFront();
@@ -670,7 +682,7 @@ namespace Falconea.ViridianManager
         private void TearDownRdp()
         {
             resizeTimer.Stop();
-            reconnectTimer.Stop();
+            reconnectAt = null;
             fullScreen = false;
             if (rdp == null) return;
             RdpHost old = rdp;
@@ -680,14 +692,55 @@ namespace Falconea.ViridianManager
             old.FatalError -= OnRdpFatalError;
             old.DesktopSizeChanged -= OnRdpDesktopSizeChanged;
             old.FullScreenChanged -= OnRdpFullScreenChanged;
+            Discard(old);
+        }
+
+        /// <summary>
+        /// Closes and disposes an RDP control. One whose connection attempt is still under way is not
+        /// touched: disconnecting or disposing it can block this thread until the attempt times out, and
+        /// a host whose VM is saving or stopping may never answer. It is hidden instead and disposed when
+        /// the attempt ends (it reports disconnected), or closed then if it came up after all.
+        /// </summary>
+        private static void Discard(RdpHost old)
+        {
+            if (ConnectionStatus(old) != 2)
+            {
+                CloseAndDispose(old);
+                return;
+            }
+            old.Visible = false;
+            Discarded.Add(old);
+            Action finish = delegate
+            {
+                if (Discarded.Remove(old)) CloseAndDispose(old);
+            };
+            old.Disconnected += delegate { if (old.IsHandleCreated) old.BeginInvoke(finish); };
+            old.FatalError += delegate { if (old.IsHandleCreated) old.BeginInvoke(finish); };
+            old.Connected += delegate { if (old.IsHandleCreated) old.BeginInvoke(finish); };
+        }
+
+        /// <summary>0 not connected, 1 connected, 2 connecting (IMsTscAx.Connected).</summary>
+        private static int ConnectionStatus(RdpHost host)
+        {
             try
             {
-                dynamic c = old.Rdp;
-                if ((int)c.Connected != 0) c.Disconnect();
+                return (int)host.Rdp.Connected;
+            }
+            catch (Exception)
+            {
+                return 0;
+            }
+        }
+
+        private static void CloseAndDispose(RdpHost host)
+        {
+            try
+            {
+                if (ConnectionStatus(host) == 1) host.Rdp.Disconnect();
             }
             catch (Exception) { }
-            consoleArea.Controls.Remove(old);
-            old.Dispose();
+            if (host.Parent != null) host.Parent.Controls.Remove(host);
+            host.Dispose();
         }
 
         protected override void Dispose(bool disposing)
@@ -696,8 +749,11 @@ namespace Falconea.ViridianManager
             {
                 TearDownRdp();
                 resizeTimer.Dispose();
-                reconnectTimer.Dispose();
                 tips.Dispose();
+                // An abandoned attempt still under way leaves with its own parent-less window rather
+                // than being disposed (and possibly blocking) with this panel.
+                foreach (RdpHost d in Discarded.ToArray())
+                    if (d.Parent == consoleArea) consoleArea.Controls.Remove(d);
             }
             base.Dispose(disposing);
         }
