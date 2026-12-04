@@ -41,6 +41,8 @@ namespace Falconea.ViridianManager
         private readonly ListBox vmList;
         private readonly Label sidebarStatus;
         private readonly Label hostButton;
+        private readonly TextBox filterBox;
+        private string filter = "";          // the VM list shows only VMs whose name contains this
         private readonly Panel content;
         private readonly Panel placeholder;          // the console area when no console is shown
         private readonly Label placeholderText;
@@ -74,6 +76,11 @@ namespace Falconea.ViridianManager
 
         [DllImport("user32.dll")]
         private static extern bool IsChild(IntPtr parent, IntPtr child);
+
+        // The grey hint an empty text box shows (EM_SETCUEBANNER).
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, string lParam);
+        private const int EM_SETCUEBANNER = 0x1501;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct GUITHREADINFO
@@ -273,6 +280,26 @@ namespace Falconea.ViridianManager
             };
             hostButton.Click += delegate { ShowHostMenu(); };
             tips.SetToolTip(hostButton, "Open another Hyper-V host, each in its own window (Ctrl+O).");
+
+            // Typing here narrows the list to VMs whose name contains the text. It only hides rows:
+            // a VM it hides keeps its console.
+            filterBox = new TextBox
+            {
+                Dock = DockStyle.Fill,
+                BorderStyle = BorderStyle.FixedSingle,
+                BackColor = Brand.ConsoleBack,
+                ForeColor = TextMain,
+            };
+            filterBox.HandleCreated += delegate { SendMessage(filterBox.Handle, EM_SETCUEBANNER, (IntPtr)1, "Filter VMs (Ctrl+F)"); };
+            filterBox.TextChanged += delegate
+            {
+                filter = filterBox.Text.Trim();
+                MergeVms(latest);
+                UpdatePlaceholder();
+            };
+            filterBox.KeyDown += OnFilterKeyDown;
+            var filterPanel = new Panel { Dock = DockStyle.Top, Height = 32, Padding = new Padding(12, 2, 12, 7), BackColor = SidebarBack };
+            filterPanel.Controls.Add(filterBox);
             sidebarStatus = new Label
             {
                 Dock = DockStyle.Bottom,
@@ -311,8 +338,9 @@ namespace Falconea.ViridianManager
             tips.SetToolTip(chkStopped, "List VMs that are off or saved too, so they can be started from here.");
 
             sidebar = new Panel { Dock = DockStyle.Left, Width = Math.Max(150, Math.Min(settings.SidebarWidth, 800)), BackColor = SidebarBack };
-            // Top-docked controls dock in reverse order of adding: the title ends up on top, the host below it.
+            // Top-docked controls dock in reverse order of adding: the title ends up on top, then the host, then the filter.
             sidebar.Controls.Add(vmList);
+            sidebar.Controls.Add(filterPanel);
             sidebar.Controls.Add(hostButton);
             sidebar.Controls.Add(sidebarTitle);
             sidebar.Controls.Add(chkStopped);
@@ -384,6 +412,11 @@ namespace Falconea.ViridianManager
                     return true;
                 case Keys.Control | Keys.O:
                     AskHost();
+                    return true;
+                case Keys.Control | Keys.F:
+                    if (!sidebarShown) SetMenuVisible(true);
+                    filterBox.Focus();
+                    filterBox.SelectAll();
                     return true;
                 case Keys.Control | Keys.Shift | Keys.V:
                     if (btnTypeClipboard.Enabled) OnTypeClipboard(btnTypeClipboard, EventArgs.Empty);
@@ -590,19 +623,11 @@ namespace Falconea.ViridianManager
                 VmSession s;
                 if (sessions.TryGetValue(vm.Id, out s)) s.UpdateVm(vm);
             }
-            List<VmInfo> vms = all.Where(IsListed).ToList();
-
-            var old = vmList.Items.Cast<VmInfo>().ToList();
-            bool same = old.Count == vms.Count && old.Zip(vms, (a, b) => a.Id == b.Id && a.Name == b.Name && a.State == b.State).All(x => x);
-            if (same)
-            {
-                // Nothing to redraw: a session's connection and an operation repaint the list themselves.
-                UpdateHeader();
-                return;
-            }
-
-            // VMs that are no longer listed lose their console session.
-            var alive = new HashSet<Guid>(vms.Select(v => v.Id));
+            // VMs that are no longer listed lose their console session. The filter only hides rows,
+            // so a VM it hides keeps its console.
+            List<VmInfo> kept = all.Where(IsListed).ToList();
+            var alive = new HashSet<Guid>(kept.Select(v => v.Id));
+            bool removed = false;
             foreach (Guid id in sessions.Keys.Where(id => !alive.Contains(id)).ToList())
             {
                 VmSession s = sessions[id];
@@ -610,6 +635,17 @@ namespace Falconea.ViridianManager
                 shown.Remove(s);
                 if (s == active) active = shown.LastOrDefault();
                 s.Dispose();
+                removed = true;
+            }
+
+            List<VmInfo> vms = kept.Where(MatchesFilter).ToList();
+            var old = vmList.Items.Cast<VmInfo>().ToList();
+            bool same = old.Count == vms.Count && old.Zip(vms, (a, b) => a.Id == b.Id && a.Name == b.Name && a.State == b.State).All(x => x);
+            if (same && !removed)
+            {
+                // Nothing to redraw: a session's connection and an operation repaint the list themselves.
+                UpdateHeader();
+                return;
             }
 
             suppressSelection = true;
@@ -628,6 +664,36 @@ namespace Falconea.ViridianManager
 
             LayoutSessions();
             UpdateHeader();
+        }
+
+        private bool MatchesFilter(VmInfo vm)
+        {
+            return filter.Length == 0 || (vm.Name ?? "").IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        /// <summary>
+        /// In the filter box: Enter opens the first VM listed, Down moves into the list, Esc clears the
+        /// filter (or, when it is empty, moves into the list).
+        /// </summary>
+        private void OnFilterKeyDown(object sender, KeyEventArgs e)
+        {
+            switch (e.KeyCode)
+            {
+                case Keys.Enter:
+                    SelectVmAt(0);
+                    break;
+                case Keys.Down:
+                    vmList.Focus();
+                    break;
+                case Keys.Escape:
+                    if (filterBox.TextLength > 0) filterBox.Clear();
+                    else vmList.Focus();
+                    break;
+                default:
+                    return;
+            }
+            e.Handled = true;
+            e.SuppressKeyPress = true;   // no beep
         }
 
         /// <summary>Keeps the list box's own selection on the active VM so keyboard navigation starts there.</summary>
@@ -809,6 +875,12 @@ namespace Falconea.ViridianManager
             else if (latest.Count == 0)
             {
                 text = "There are no virtual machines on " + HostName + ".";
+            }
+            else if (vmList.Items.Count == 0 && filter.Length > 0)
+            {
+                text = "No virtual machine matches “" + filter + "”" + (chkStopped.Checked ? "." : " (stopped VMs aren't listed).");
+                button = "Clear filter";
+                action = delegate { filterBox.Clear(); };
             }
             else if (vmList.Items.Count == 0)
             {
