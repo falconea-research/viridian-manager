@@ -20,3 +20,9 @@ Security fixes go into the latest release only.
 - VM consoles use the Windows Remote Desktop ActiveX control and authenticate with
   the current Windows identity through CredSSP. Credentials are not delegated to
   the host.
+- A host opened as another account: Windows' own credentials dialog asks for it,
+  and the app starts again with `CreateProcessWithLogonW(LOGON_NETCREDENTIALS_ONLY)`
+  (what `runas /netonly` does), so the account is used on the network only. The
+  password is passed in unmanaged memory, never becomes a .NET string, is wiped
+  right after the process starts and is never stored; only the account's name is
+  remembered (in the recent hosts).

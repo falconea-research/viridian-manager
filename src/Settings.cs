@@ -34,15 +34,34 @@ namespace Falconea.ViridianManager
         public bool ZoomToFit;
         public bool ShowStopped;
         public readonly HashSet<Guid> EnhancedVms = new HashSet<Guid>();
-        public readonly List<string> RecentHosts = new List<string>();   // remote hosts, most recent first
+        public readonly List<RecentHost> RecentHosts = new List<RecentHost>();   // remote hosts, most recent first
 
-        /// <summary>Puts a remote host first in the recent hosts and saves.</summary>
-        public void AddRecentHost(string host)
+        // The recent hosts are shared with the app's other processes (one per account a host is opened as),
+        // so they are read from the file before each change and written at once.
+
+        /// <summary>Puts a remote host, and the account it was opened as (null: the app's own), first in the recent hosts.</summary>
+        public void AddRecentHost(string host, string user)
         {
-            RecentHosts.RemoveAll(h => string.Equals(h, host, StringComparison.OrdinalIgnoreCase));
-            RecentHosts.Insert(0, host);
+            RefreshRecentHosts();
+            var entry = new RecentHost(host, user);
+            RecentHosts.RemoveAll(h => h.Same(entry));
+            RecentHosts.Insert(0, entry);
             if (RecentHosts.Count > MaxRecentHosts) RecentHosts.RemoveRange(MaxRecentHosts, RecentHosts.Count - MaxRecentHosts);
-            Save();
+            Save(false);
+        }
+
+        public void ForgetRecentHosts()
+        {
+            RecentHosts.Clear();
+            Save(false);
+        }
+
+        /// <summary>Takes the recent hosts from the file, where another of the app's processes may have added some.</summary>
+        public void RefreshRecentHosts()
+        {
+            AppSettings onDisk = Load();
+            RecentHosts.Clear();
+            RecentHosts.AddRange(onDisk.RecentHosts);
         }
 
         private static string FilePath
@@ -83,8 +102,10 @@ namespace Falconea.ViridianManager
             return settings;
         }
 
-        public void Save()
+        /// <summary>Writes the settings. <paramref name="refreshRecent"/>: keep the recent hosts the file has (another process's).</summary>
+        public void Save(bool refreshRecent = true)
         {
+            if (refreshRecent) RefreshRecentHosts();
             var lines = new List<string>
             {
                 "# falconea Viridian Manager settings. Delete this file to go back to the defaults.",
@@ -127,9 +148,8 @@ namespace Falconea.ViridianManager
                 {
                     foreach (string part in value.Split(','))
                     {
-                        string host = part.Trim();
-                        if (host.Length > 0 && Uri.CheckHostName(host) != UriHostNameType.Unknown && RecentHosts.Count < MaxRecentHosts)
-                            RecentHosts.Add(host);
+                        RecentHost entry = RecentHost.Parse(part);
+                        if (entry != null && RecentHosts.Count < MaxRecentHosts) RecentHosts.Add(entry);
                     }
                     break;
                 }
@@ -153,6 +173,50 @@ namespace Falconea.ViridianManager
         private static string Bool(bool value)
         {
             return value ? "1" : "0";
+        }
+    }
+
+    /// <summary>A Hyper-V host opened lately, and the account it was opened as (null: the app's own Windows account).</summary>
+    internal sealed class RecentHost
+    {
+        public readonly string Host;
+        public readonly string User;
+
+        public RecentHost(string host, string user)
+        {
+            Host = host;
+            User = string.IsNullOrWhiteSpace(user) ? null : user.Trim();
+        }
+
+        /// <summary>"HV-HOST01", or "HV-HOST01 as CORP\hypervadmin".</summary>
+        public string Label
+        {
+            get { return User == null ? Host : Host + " as " + User; }
+        }
+
+        public bool Same(RecentHost other)
+        {
+            return string.Equals(Host, other.Host, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(User, other.User, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// In the file: "host", or "user@host". A user name may itself contain an @ (user@domain), a host
+        /// name never does, so the host is what follows the last one. Windows user names have no commas.
+        /// </summary>
+        public override string ToString()
+        {
+            return User == null ? Host : User + "@" + Host;
+        }
+
+        public static RecentHost Parse(string text)
+        {
+            string s = text.Trim();
+            int at = s.LastIndexOf('@');
+            string host = at < 0 ? s : s.Substring(at + 1);
+            string user = at < 0 ? null : s.Substring(0, at);
+            if (host.Length == 0 || Uri.CheckHostName(host) == UriHostNameType.Unknown) return null;
+            return new RecentHost(host, user);
         }
     }
 }

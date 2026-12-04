@@ -33,6 +33,7 @@ namespace Falconea.ViridianManager
         private readonly string rdpServer;
         private readonly string hostKey;     // which host this window shows (see HostKeyOf)
         private bool hostRecorded;           // a remote host goes into the recent hosts once its VMs have been read
+        private bool hostDeniedAccess;       // the last refresh failed because the account may not manage Hyper-V there
         private readonly Dictionary<Guid, VmSession> sessions = new Dictionary<Guid, VmSession>();
         private readonly List<VmSession> shown = new List<VmSession>();   // sessions on screen, in tile order
 
@@ -115,8 +116,8 @@ namespace Falconea.ViridianManager
         private bool loaded;          // the first refresh has finished
         private string hostError;     // why the last refresh failed, or null
 
-        /// <summary>A window on one Hyper-V host (null: this computer). <paramref name="near"/>: open beside that window.</summary>
-        public MainForm(string host, Form near)
+        /// <summary>A window on one Hyper-V host (null: this computer). <paramref name="near"/>: open beside a window there (or empty).</summary>
+        public MainForm(string host, Rectangle near)
         {
             hostKey = HostKeyOf(host);
             bool local = hostKey.Length == 0;
@@ -124,7 +125,7 @@ namespace Falconea.ViridianManager
             wmiHost = local ? "." : host;
             rdpServer = local ? "localhost" : host;
 
-            baseTitle = Brand.ProductName + (local ? "" : " — " + host);
+            baseTitle = Brand.ProductName + (local ? "" : " — " + host + AsUserSuffix);
             Text = baseTitle;
             if (Brand.AppIcon != null) Icon = Brand.AppIcon;
             Font = new Font("Segoe UI", 9f);
@@ -279,7 +280,7 @@ namespace Falconea.ViridianManager
             {
                 Dock = DockStyle.Top,
                 Height = 22,
-                Text = "on " + HostName + " ▾",
+                Text = "on " + HostName + AsUserSuffix + " ▾",
                 ForeColor = Link,
                 Font = subFont,
                 TextAlign = ContentAlignment.TopLeft,
@@ -427,7 +428,10 @@ namespace Falconea.ViridianManager
                     SetMenuVisible(!sidebarShown);
                     return true;
                 case Keys.Control | Keys.O:
-                    AskHost();
+                    AskHost(false);
+                    return true;
+                case Keys.Control | Keys.Shift | Keys.O:
+                    AskHost(true);
                     return true;
                 case Keys.Control | Keys.F:
                     if (!sidebarShown) SetMenuVisible(true);
@@ -473,12 +477,12 @@ namespace Falconea.ViridianManager
         /// now, it opens at 1440×920 (smaller where the screen is) in the middle of the screen under the mouse.
         /// A window opened from another one (another host) opens a little below and right of it.
         /// </summary>
-        private void PlaceWindow(Form near)
+        private void PlaceWindow(Rectangle near)
         {
             StartPosition = FormStartPosition.Manual;
-            if (near != null)
+            if (!near.IsEmpty)
             {
-                Rectangle from = near.WindowState == FormWindowState.Normal ? near.Bounds : near.RestoreBounds;
+                Rectangle from = near;
                 from.Offset(32, 32);
                 if (IsOnScreen(from))
                 {
@@ -586,7 +590,7 @@ namespace Falconea.ViridianManager
                 if (!hostRecorded && hostKey.Length > 0)
                 {
                     hostRecorded = true;
-                    settings.AddRecentHost(wmiHost);
+                    settings.AddRecentHost(wmiHost, Program.NetworkUser);
                 }
                 MergeVms(all);
                 int live = all.Count(v => v.IsLive);
@@ -607,6 +611,7 @@ namespace Falconea.ViridianManager
                     // Said in full in the console area (when no console is shown) and in the tooltip here.
                     loaded = true;
                     hostError = DescribeHostError(ex);
+                    hostDeniedAccess = IsAccessDenied(ex);
                     sidebarStatus.ForeColor = StatusDisconnected;
                     sidebarStatus.Text = "Can't read the VMs · " + DateTime.Now.ToString("HH:mm:ss");
                     tips.SetToolTip(sidebarStatus, hostError);
@@ -902,7 +907,14 @@ namespace Falconea.ViridianManager
         {
             string text, button = null;
             Action action = null;
-            if (hostError != null)
+            if (hostError != null && hostDeniedAccess && hostKey.Length > 0)
+            {
+                // Another account may be allowed: open the host again as it (F5 still tries this one again).
+                text = "Can't read the virtual machines on " + HostName + AsUserSuffix + ".\n\n" + hostError + "\n\nF5 tries again.";
+                button = "Connect as another user…";
+                action = delegate { OpenAsOtherUser(wmiHost, true); };
+            }
+            else if (hostError != null)
             {
                 text = "Can't read the virtual machines on " + HostName + ".\n\n" + hostError;
                 button = "Try again";
@@ -951,13 +963,22 @@ namespace Falconea.ViridianManager
             placeholderAction = action;
         }
 
+        private static bool IsAccessDenied(Exception ex)
+        {
+            var wmi = ex as ManagementException;
+            return ex is UnauthorizedAccessException || (wmi != null && wmi.ErrorCode == ManagementStatus.AccessDenied);
+        }
+
         /// <summary>A failure to read the VMs, said with what to do about it where the cause is known.</summary>
         private string DescribeHostError(Exception ex)
         {
             var wmi = ex as ManagementException;
             var com = ex as COMException;
-            if (ex is UnauthorizedAccessException || (wmi != null && wmi.ErrorCode == ManagementStatus.AccessDenied))
-                return "Access denied. Run the app as an administrator, or add your account to the Hyper-V Administrators group on " + HostName + ".";
+            if (IsAccessDenied(ex))
+                return hostKey.Length > 0
+                    ? "Access denied: " + (Program.NetworkUser ?? "your account") + " may not manage Hyper-V on " + HostName +
+                      ". Use an account that is an administrator or in Hyper-V Administrators there."
+                    : "Access denied. Run the app as an administrator, or add your account to the Hyper-V Administrators group on " + HostName + ".";
             if (wmi != null && wmi.ErrorCode == ManagementStatus.InvalidNamespace)
                 return "Hyper-V's management service isn't available on " + HostName + ". Is the Hyper-V role installed?";
             if (com != null && unchecked((uint)com.ErrorCode) == 0x800706BA)
@@ -991,42 +1012,96 @@ namespace Falconea.ViridianManager
             return h.ToUpperInvariant();
         }
 
-        /// <summary>This computer, the hosts opened lately, and another one: each opens in its own window.</summary>
+        /// <summary>" as CORP\admin" for a remote host when this process uses another account on the network, else "".</summary>
+        private string AsUserSuffix
+        {
+            get { return hostKey.Length > 0 && Program.NetworkUser != null ? " as " + Program.NetworkUser : ""; }
+        }
+
+        /// <summary>
+        /// This computer, the hosts opened lately (and as which account), another host, or another host as
+        /// another account. Each opens in its own window; one as another account, in its own process.
+        /// </summary>
         private void ShowHostMenu()
         {
+            settings.RefreshRecentHosts();   // another of the app's processes may have opened some
             ContextMenuStrip menu = NewMenu();
             menu.ShowCheckMargin = true;
 
             ToolStripMenuItem local = Item("This computer", true, delegate { Program.OpenWindow(null, this); });
             local.Checked = hostKey.Length == 0;
             menu.Items.Add(local);
-            foreach (string recent in settings.RecentHosts)
+            foreach (RecentHost recent in settings.RecentHosts)
             {
-                string h = recent;
-                ToolStripMenuItem item = Item(h, true, delegate { Program.OpenWindow(h, this); });
-                item.Checked = HostKeyOf(h) == hostKey;
+                RecentHost entry = recent;
+                // This process's own account (or none named): a window here. Another account: its own process.
+                bool here = entry.User == null || string.Equals(entry.User, Program.NetworkUser, StringComparison.OrdinalIgnoreCase);
+                ToolStripMenuItem item = Item(entry.Label + (here ? "" : "…"), true, delegate
+                {
+                    if (here) Program.OpenWindow(entry.Host, this);
+                    else OpenAsOtherUser(entry.Host, entry.User, false);
+                });
+                item.Checked = here && HostKeyOf(entry.Host) == hostKey;
                 menu.Items.Add(item);
             }
             menu.Items.Add(new ToolStripSeparator());
-            ToolStripMenuItem other = Item("Open another host…", true, delegate { AskHost(); });
+            ToolStripMenuItem other = Item("Open another host…", true, delegate { AskHost(false); });
             other.ShortcutKeyDisplayString = "Ctrl+O";
             menu.Items.Add(other);
+            ToolStripMenuItem asOther = Item("Open a host as another user…", true, delegate { AskHost(true); });
+            asOther.ShortcutKeyDisplayString = "Ctrl+Shift+O";
+            asOther.ToolTipText = "For a host your Windows account may not manage: Windows asks for another account,\nand the app opens the host again using it on the network (like runas /netonly).";
+            menu.Items.Add(asOther);
             if (settings.RecentHosts.Count > 0)
-                menu.Items.Add(Item("Forget recent hosts", true, delegate { settings.RecentHosts.Clear(); settings.Save(); }));
+                menu.Items.Add(Item("Forget recent hosts", true, delegate { settings.ForgetRecentHosts(); }));
             menu.Show(hostButton, new Point(10, hostButton.Height));
         }
 
-        /// <summary>Asks for a host's name and opens it in a new window.</summary>
-        private void AskHost()
+        /// <summary>Asks for a host's name and opens it in a new window, as this account or (<paramref name="asOtherUser"/>) another.</summary>
+        private void AskHost(bool asOtherUser)
         {
-            string name = TextPrompt.Ask(this, "Open Hyper-V host", "Name or address of the Hyper-V host (it opens in a new window):", "", 253);
+            string name = TextPrompt.Ask(this, asOtherUser ? "Open Hyper-V host as another user" : "Open Hyper-V host",
+                "Name or address of the Hyper-V host (it opens in a new window):", "", 253);
             if (name == null) return;
             if (Uri.CheckHostName(name) == UriHostNameType.Unknown)
             {
                 DarkDialog.Show(this, "“" + name + "” isn't a host name or address.", "Use a computer name (HV-HOST01), a DNS name or an IP address.", DialogKind.Warning);
                 return;
             }
-            Program.OpenWindow(name, this);
+            if (!asOtherUser) Program.OpenWindow(name, this);
+            else if (HostKeyOf(name).Length == 0)
+                DarkDialog.Show(this, "This computer is managed with the account the app runs as.",
+                    "Another account is used on the network only, so it applies to remote hosts. To use another account here, run the app as it.",
+                    DialogKind.Information);
+            else OpenAsOtherUser(name, LastUserFor(name), false);
+        }
+
+        /// <summary>The account a host was last opened as, to suggest it again.</summary>
+        private string LastUserFor(string host)
+        {
+            RecentHost last = settings.RecentHosts.FirstOrDefault(r => r.User != null && HostKeyOf(r.Host) == HostKeyOf(host));
+            return last == null ? Program.NetworkUser : last.User;
+        }
+
+        private void OpenAsOtherUser(string host, bool replaceThisWindow)
+        {
+            OpenAsOtherUser(host, LastUserFor(host), replaceThisWindow);
+        }
+
+        /// <summary>
+        /// Opens a host as another account in a new process (see OtherUser). From a window that couldn't read
+        /// the host (<paramref name="replaceThisWindow"/>), the new window takes its place.
+        /// </summary>
+        private void OpenAsOtherUser(string host, string suggestedUser, bool replaceThisWindow)
+        {
+            string error;
+            Rectangle near = Program.BoundsOf(this);
+            if (replaceThisWindow) near.Offset(-32, -32);   // the new window opens exactly where this one was
+            OtherUserResult result = OtherUser.Open(this, host, suggestedUser, near, out error);
+            if (result == OtherUserResult.Failed)
+                DarkDialog.Show(this, "Could not open " + host + " as another user.", error, DialogKind.Warning);
+            else if (result == OtherUserResult.Opened && replaceThisWindow)
+                Close();
         }
 
         /// <summary>Picks the column count that gives the largest 4:3 consoles; a short last row is stretched.</summary>
