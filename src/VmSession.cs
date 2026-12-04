@@ -13,10 +13,19 @@ namespace Falconea.ViridianManager
     /// One console connection to one VM. Connects to the Hyper-V VMBus RDP endpoint
     /// (port 2179) the same way vmconnect.exe does. In split view it shows a caption bar.
     /// </summary>
+    /// <remarks>
+    /// An enhanced session is used when it is asked for and Hyper-V says the guest offers one. Until
+    /// then (the guest is starting, or rebooting) the basic console is shown, and the session switches
+    /// over once the guest is ready, as vmconnect does. A connection that drops while the VM keeps
+    /// running is opened again a few times, unless it was closed on purpose or another one took over.
+    /// </remarks>
     public sealed class VmSession : Panel
     {
         private const int HyperVConsolePort = 2179;
         private const int MaxZoomPercent = 300;   // highest zoom verified to work
+
+        // Seconds to wait before each attempt to reopen a dropped connection.
+        private static readonly int[] ReconnectDelays = { 2, 5, 10, 20, 30 };
 
         private static readonly Color ConsoleBack = Brand.ConsoleBack;
         private static readonly Color TileBorder = Brand.TileBorder;
@@ -34,6 +43,7 @@ namespace Falconea.ViridianManager
         private readonly Label overlayText;
         private readonly Button overlayButton;
         private readonly Timer resizeTimer;
+        private readonly Timer reconnectTimer;
         private readonly ToolTip tips = new ToolTip();
         private RdpHost rdp;
         private Size remoteSize = Size.Empty;
@@ -42,6 +52,12 @@ namespace Falconea.ViridianManager
         private bool fillArea;
         private int zoomPercent = 100;
         private bool busy;
+        private bool enhanced;              // an enhanced session is asked for
+        private bool enhancedConnection;    // the current (or last) connection is an enhanced one
+        private bool enhancedFailed;        // an enhanced session didn't come up; basic until the guest is ready again
+        private bool fullScreen;
+        private bool userDisconnected;      // the connection was closed on purpose: don't reopen it
+        private int reconnectAttempts;
 
         public event EventHandler StateChanged;
         public event EventHandler CloseRequested;
@@ -49,8 +65,26 @@ namespace Falconea.ViridianManager
 
         public SessionState State { get; private set; }
         public string StatusText { get; private set; }
-        public bool Enhanced { get; set; }
         public VmInfo Vm { get { return vm; } }
+
+        /// <summary>An enhanced session is asked for (it is used when the guest offers one).</summary>
+        public bool Enhanced
+        {
+            get { return enhanced; }
+            set { enhanced = value; enhancedFailed = false; }
+        }
+
+        /// <summary>The console open now is an enhanced session (Ctrl+V pastes, keys aren't typed through WMI).</summary>
+        public bool IsEnhancedConnection
+        {
+            get { return rdp != null && enhancedConnection; }
+        }
+
+        /// <summary>The console can go full screen: it is connected and not full screen already.</summary>
+        public bool CanGoFullScreen
+        {
+            get { return rdp != null && State == SessionState.Connected && !fullScreen; }
+        }
 
         public string ShortStatus
         {
@@ -59,8 +93,9 @@ namespace Falconea.ViridianManager
                 switch (State)
                 {
                     case SessionState.Connecting: return "connecting…";
-                    case SessionState.Connected: return Enhanced ? "connected (enhanced)" : "connected";
-                    case SessionState.Disconnected: return "disconnected";
+                    case SessionState.Connected:
+                        return enhancedConnection ? "connected (enhanced)" : enhanced ? "connected (basic)" : "connected";
+                    case SessionState.Disconnected: return reconnectTimer.Enabled ? "reconnecting…" : "disconnected";
                     default: return vm.IsLive ? "not connected" : vm.StateText.ToLowerInvariant();
                 }
             }
@@ -91,6 +126,12 @@ namespace Falconea.ViridianManager
         {
             get { return fillArea; }
             set { fillArea = value; LayoutConsole(); }
+        }
+
+        /// <summary>An enhanced session would be used if the console were opened now.</summary>
+        private bool WantsEnhancedNow
+        {
+            get { return enhanced && vm.EnhancedAvailable && !enhancedFailed; }
         }
 
         public VmSession(VmInfo vm, string server)
@@ -182,19 +223,29 @@ namespace Falconea.ViridianManager
 
             resizeTimer = new Timer { Interval = 600 };
             resizeTimer.Tick += delegate { resizeTimer.Stop(); PushEnhancedResolution(); };
+            reconnectTimer = new Timer();
+            reconnectTimer.Tick += delegate
+            {
+                reconnectTimer.Stop();
+                if (State == SessionState.Disconnected && vm.IsLive) Open();
+            };
 
             SetState(SessionState.Idle, vm.IsLive ? "Not connected." : StoppedText());
         }
 
         /// <summary>
         /// Takes the VM's latest state from the refresh. A VM that stops loses its console and offers Start;
-        /// one that comes back while on screen is connected again.
+        /// one that comes back while on screen is connected again. A basic console showing while an
+        /// enhanced session is asked for switches over once the guest offers one.
         /// </summary>
         public void UpdateVm(VmInfo latest)
         {
             bool wasLive = vm.IsLive;
+            bool couldEnhance = vm.EnhancedAvailable;
             vm = latest;
             captionTitle.Text = vm.Name;
+            if (!couldEnhance && vm.EnhancedAvailable) enhancedFailed = false;   // the guest is ready now: try again
+
             if (wasLive && !vm.IsLive)
             {
                 TearDownRdp();
@@ -209,6 +260,10 @@ namespace Falconea.ViridianManager
             {
                 SetState(SessionState.Idle, StoppedText());
             }
+            else if (vm.IsLive && State == SessionState.Connected && !enhancedConnection && WantsEnhancedNow)
+            {
+                Open();
+            }
         }
 
         private string StoppedText()
@@ -218,7 +273,22 @@ namespace Falconea.ViridianManager
             return vm.Name + ": " + vm.StateText.ToLowerInvariant() + "…";
         }
 
+        /// <summary>Asks for an enhanced session or the basic console, reconnecting when that changes what is open.</summary>
+        public void SetEnhanced(bool on)
+        {
+            Enhanced = on;
+            if (vm.IsLive && State != SessionState.Idle && WantsEnhancedNow != enhancedConnection) Connect();
+            else SetState(State, StatusText);   // the status line says which kind of session it is
+        }
+
+        /// <summary>Opens the console (again), as the user asked: any automatic reconnecting starts over.</summary>
         public void Connect()
+        {
+            reconnectAttempts = 0;
+            Open();
+        }
+
+        private void Open()
         {
             TearDownRdp();
             if (!vm.IsLive)
@@ -228,12 +298,15 @@ namespace Falconea.ViridianManager
             }
             remoteSize = Size.Empty;
             zoomPercent = 100;
+            userDisconnected = false;
+            enhancedConnection = WantsEnhancedNow;
 
             rdp = new RdpHost();
             rdp.Connected += OnRdpConnected;
             rdp.Disconnected += OnRdpDisconnected;
             rdp.FatalError += OnRdpFatalError;
             rdp.DesktopSizeChanged += OnRdpDesktopSizeChanged;
+            rdp.FullScreenChanged += OnRdpFullScreenChanged;
 
             try
             {
@@ -254,20 +327,28 @@ namespace Falconea.ViridianManager
 
                 dynamic adv = c.AdvancedSettings9;
                 adv.RDPPort = HyperVConsolePort;
-                adv.PCB = vm.WmiName + (Enhanced ? ";EnhancedMode=1" : "");
+                adv.PCB = vm.WmiName + (enhancedConnection ? ";EnhancedMode=1" : "");
                 adv.AuthenticationServiceClass = "Microsoft Virtual Console Service";
                 adv.EnableCredSspSupport = true;
                 adv.NegotiateSecurityLayer = false;
                 adv.AuthenticationLevel = 0;
                 adv.SmartSizing = true;
-                adv.EnableAutoReconnect = false;
-                adv.RedirectClipboard = true;   // takes effect in enhanced sessions
+                adv.EnableAutoReconnect = false;   // reconnecting is done here, knowing whether the VM still runs
+                adv.RedirectClipboard = true;      // takes effect in enhanced sessions
+
+                // Full screen is the control's own, as in vmconnect: a bar at the top of the screen names
+                // the VM and leads back (so does Ctrl+Alt+Break). Minimizing from there is left out, because
+                // the control would ask this window to do it. Optional: an older control connects without them.
+                string title = vm.Name + " — " + Brand.ProductName;
+                Optional(delegate { c.FullScreenTitle = title; });
+                Optional(delegate { adv.DisplayConnectionBar = true; });
+                Optional(delegate { adv.ConnectionBarShowMinimizeButton = false; });
 
                 // Authenticate to the host with the current Windows identity without delegating credentials.
                 object disable = true;
                 rdp.ExtendedSettings.set_Property("DisableCredentialsDelegation", ref disable);
 
-                SetState(SessionState.Connecting, "Connecting to " + vm.Name + "…");
+                SetState(SessionState.Connecting, "Connecting to " + vm.Name + (enhancedConnection ? " (enhanced session)…" : "…"));
                 c.Connect();
             }
             catch (Exception ex)
@@ -276,9 +357,18 @@ namespace Falconea.ViridianManager
             }
         }
 
+        private static void Optional(Action set)
+        {
+            try { set(); }
+            catch (Exception) { }
+        }
+
+        /// <summary>Closes the connection on purpose: it is not reopened until asked.</summary>
         public void Disconnect()
         {
             if (rdp == null) return;
+            userDisconnected = true;
+            reconnectTimer.Stop();
             try
             {
                 dynamic c = rdp.Rdp;
@@ -287,20 +377,105 @@ namespace Falconea.ViridianManager
             catch (Exception) { }
         }
 
+        /// <summary>Shows the console full screen, as vmconnect does; Ctrl+Alt+Break or the bar at the top comes back.</summary>
+        public void EnterFullScreen()
+        {
+            if (!CanGoFullScreen) return;
+            try
+            {
+                rdp.Rdp.FullScreen = true;
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(FindForm(), "Could not show " + vm.Name + " full screen:\n" + ex.Message, Brand.ProductName,
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
         public void FocusConsole()
         {
             if (rdp != null && State == SessionState.Connected) rdp.Focus();
         }
 
+        /// <summary>Runs an action once the RDP control's current event has returned (it must not be torn down inside one).</summary>
+        private void Later(Action action)
+        {
+            if (IsHandleCreated && !IsDisposed) BeginInvoke(action);
+        }
+
         private void OnRdpConnected(object sender, EventArgs e)
         {
+            reconnectAttempts = 0;
             SetState(SessionState.Connected, "Connected");
-            BeginInvoke((Action)FocusConsole);
+            Later(FocusConsole);
         }
 
         private void OnRdpDisconnected(int reason)
         {
-            SetState(SessionState.Disconnected, DescribeDisconnect(reason));
+            bool wasConnected = State == SessionState.Connected;
+            int extended = ExtendedReason();
+
+            // An enhanced session that never came up (the guest wasn't ready after all): show the basic
+            // console instead, at once. The enhanced one is tried again when Hyper-V next says it's offered.
+            if (!wasConnected && enhancedConnection && !userDisconnected && vm.IsLive)
+            {
+                enhancedFailed = true;
+                SetState(SessionState.Connecting, "The enhanced session didn't start. Connecting to the basic console…");
+                Later(Open);
+                return;
+            }
+
+            string text = DescribeDisconnect(reason, extended);
+            if (ShouldReconnect(reason, extended, wasConnected))
+            {
+                int delay = ReconnectDelays[reconnectAttempts];
+                reconnectAttempts++;
+                reconnectTimer.Interval = delay * 1000;
+                reconnectTimer.Start();   // before SetState, so the status reads "reconnecting"
+                SetState(SessionState.Disconnected, text + "\n\nReconnecting in " + delay + " s…");
+            }
+            else
+            {
+                SetState(SessionState.Disconnected, text);
+            }
+        }
+
+        /// <summary>
+        /// A dropped connection is reopened while the VM runs: after a guest reboot or log-off, or a network
+        /// hiccup. Not when it was closed here, when the guest's user disconnected, when another connection
+        /// took the console over (that would take it back from them), when the host refused it, or after
+        /// a few attempts. A connection that never came up isn't retried on its own.
+        /// </summary>
+        private bool ShouldReconnect(int reason, int extended, bool wasConnected)
+        {
+            if (userDisconnected || !vm.IsLive) return false;
+            if (!wasConnected && reconnectAttempts == 0) return false;
+            if (reconnectAttempts >= ReconnectDelays.Length) return false;
+            if (reason == 1) return false;   // disconnected on this side (the full-screen bar's close button)
+            switch (extended)
+            {
+                case 1:    // API-initiated disconnect
+                case 5:    // replaced by another connection
+                case 7:    // server denied the connection
+                case 8:    // server denied the connection (FIPS)
+                case 9:    // insufficient privileges
+                case 10:   // fresh credentials required
+                case 11:   // disconnected by the guest's user
+                    return false;
+            }
+            return true;
+        }
+
+        private int ExtendedReason()
+        {
+            try
+            {
+                return (int)rdp.Rdp.ExtendedDisconnectReason;
+            }
+            catch (Exception)
+            {
+                return 0;
+            }
         }
 
         private void OnRdpFatalError(int code)
@@ -314,14 +489,37 @@ namespace Falconea.ViridianManager
             LayoutConsole();
         }
 
-        private string DescribeDisconnect(int reason)
+        private void OnRdpFullScreenChanged(bool on)
         {
+            fullScreen = on;
+            if (on)
+            {
+                // Full screen draws the console as smart sizing does (shrunk to fit the screen), and an
+                // enhanced session takes the screen's resolution.
+                SetZoom(100);
+                if (enhancedConnection) PushResolution(Screen.FromControl(this).Bounds.Size);
+            }
+            else
+            {
+                LayoutConsole();
+                if (enhancedConnection)
+                {
+                    resizeTimer.Stop();
+                    resizeTimer.Start();
+                }
+                Later(FocusConsole);
+            }
+            SetState(State, StatusText);
+        }
+
+        private string DescribeDisconnect(int reason, int extended)
+        {
+            if (extended == 5) return "Disconnected: another connection to this VM's console took over.";
             // 1 = local disconnect, 2 = remote disconnect by user, 3 = remote disconnect by server.
             if (reason == 1 || reason == 2 || reason == 3) return "Disconnected.";
             try
             {
                 dynamic c = rdp.Rdp;
-                int extended = (int)c.ExtendedDisconnectReason;
                 string text = (string)c.GetErrorDescription((uint)reason, (uint)extended);
                 if (!string.IsNullOrWhiteSpace(text)) return text + "\n(code " + reason + ")";
             }
@@ -338,7 +536,7 @@ namespace Falconea.ViridianManager
             overlayText.Text = text;
             // A stopped VM offers Start; one between states (stopping, saving...) offers nothing.
             overlayButton.Visible = state != SessionState.Connecting && (vm.IsLive || vm.IsStopped);
-            overlayButton.Text = !vm.IsLive ? "Start" : state == SessionState.Idle ? "Connect" : "Reconnect";
+            overlayButton.Text = !vm.IsLive ? "Start" : state == SessionState.Idle ? "Connect" : reconnectTimer.Enabled ? "Reconnect now" : "Reconnect";
             overlay.Visible = showOverlay;
             if (showOverlay) overlay.BringToFront();
             captionStatus.Text = "· " + ShortStatus;
@@ -358,7 +556,7 @@ namespace Falconea.ViridianManager
         private void OnConsoleAreaResize(object sender, EventArgs e)
         {
             LayoutConsole();
-            if (Enhanced && State == SessionState.Connected)
+            if (enhancedConnection && State == SessionState.Connected && !fullScreen)
             {
                 resizeTimer.Stop();
                 resizeTimer.Start();
@@ -368,10 +566,11 @@ namespace Falconea.ViridianManager
         /// <summary>
         /// Fits the console into the area keeping the guest's aspect ratio. Upscales only with
         /// <see cref="FillArea"/> in a basic session; enhanced sessions already match the area.
+        /// Full screen is left to the control.
         /// </summary>
         private void LayoutConsole()
         {
-            if (rdp == null) return;
+            if (rdp == null || fullScreen) return;
             Rectangle area = consoleArea.ClientRectangle;
             if (remoteSize.IsEmpty || area.Width <= 0 || area.Height <= 0)
             {
@@ -380,7 +579,7 @@ namespace Falconea.ViridianManager
             }
             double scale = Math.Min((double)area.Width / remoteSize.Width, (double)area.Height / remoteSize.Height);
             int zoom = 100;
-            if (fillArea && !Enhanced && scale > 1.0 && State == SessionState.Connected)
+            if (fillArea && !enhancedConnection && scale > 1.0 && State == SessionState.Connected)
                 zoom = Math.Min(MaxZoomPercent, (int)Math.Floor(scale * 100));
             if (!SetZoom(zoom)) zoom = 100;
 
@@ -435,11 +634,19 @@ namespace Falconea.ViridianManager
 
         private void PushEnhancedResolution()
         {
-            if (rdp == null || !Enhanced || State != SessionState.Connected) return;
-            Size s = EnhancedDesktopSize();
+            if (fullScreen) return;   // full screen keeps the screen's resolution
+            PushResolution(EnhancedDesktopSize());
+        }
+
+        /// <summary>Asks an enhanced session's guest to change its resolution to <paramref name="size"/>.</summary>
+        private void PushResolution(Size size)
+        {
+            if (rdp == null || !enhancedConnection || State != SessionState.Connected) return;
+            int w = Math.Min(size.Width & ~3, 8192), h = Math.Min(size.Height & ~3, 8192);
+            if (w < 640 || h < 480) return;
             try
             {
-                rdp.Rdp.UpdateSessionDisplaySettings((uint)s.Width, (uint)s.Height, (uint)s.Width, (uint)s.Height, 0u, 100u, 100u);
+                rdp.Rdp.UpdateSessionDisplaySettings((uint)w, (uint)h, (uint)w, (uint)h, 0u, 100u, 100u);
             }
             catch (Exception)
             {
@@ -450,6 +657,8 @@ namespace Falconea.ViridianManager
         private void TearDownRdp()
         {
             resizeTimer.Stop();
+            reconnectTimer.Stop();
+            fullScreen = false;
             if (rdp == null) return;
             RdpHost old = rdp;
             rdp = null;
@@ -457,6 +666,7 @@ namespace Falconea.ViridianManager
             old.Disconnected -= OnRdpDisconnected;
             old.FatalError -= OnRdpFatalError;
             old.DesktopSizeChanged -= OnRdpDesktopSizeChanged;
+            old.FullScreenChanged -= OnRdpFullScreenChanged;
             try
             {
                 dynamic c = old.Rdp;
@@ -473,6 +683,7 @@ namespace Falconea.ViridianManager
             {
                 TearDownRdp();
                 resizeTimer.Dispose();
+                reconnectTimer.Dispose();
                 tips.Dispose();
             }
             base.Dispose(disposing);

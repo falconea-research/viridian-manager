@@ -14,6 +14,22 @@ namespace Falconea.ViridianManager
         public string WmiName;   // Msvm_ComputerSystem.Name, the VM GUID as Hyper-V formats it
         public string Name;      // display name
         public ushort State;
+        public ushort EnhancedModeState;   // Msvm_ComputerSystem.EnhancedSessionModeState; 0 when the host doesn't say
+
+        /// <summary>
+        /// Hyper-V offers an enhanced session now: the host's policy allows it and the guest is ready for it.
+        /// A host that doesn't report it is taken at its word that it might.
+        /// </summary>
+        public bool EnhancedAvailable
+        {
+            get { return EnhancedModeState == 0 || EnhancedModeState == HyperV.EnhancedModeAvailable; }
+        }
+
+        /// <summary>The host's policy forbids enhanced sessions, so asking for one can never work.</summary>
+        public bool EnhancedForbidden
+        {
+            get { return EnhancedModeState == HyperV.EnhancedModeNotAllowed; }
+        }
 
         /// <summary>Has a console to connect to: running, paused, or on its way up or down.</summary>
         public bool IsLive
@@ -92,6 +108,11 @@ namespace Falconea.ViridianManager
         public const ushort StatePausedV1 = 32768;
         public const ushort StateSavedV1 = 32769;
 
+        // Msvm_ComputerSystem.EnhancedSessionModeState.
+        public const ushort EnhancedModeAvailable = 2;      // allowed and available
+        public const ushort EnhancedModeNotAllowed = 3;     // the host's Enhanced Session Mode Policy is off
+        public const ushort EnhancedModeNotAvailable = 6;   // allowed, but the guest doesn't offer it now
+
         // RequestStateChange's RequestedState.
         private const ushort RequestStart = 2;     // also resumes a paused VM and restores a saved one
         private const ushort RequestTurnOff = 3;   // also discards a saved state
@@ -127,7 +148,8 @@ namespace Falconea.ViridianManager
         {
             var list = new List<VmInfo>();
             var scope = Connect(host);
-            var query = new ObjectQuery("SELECT Name, ElementName, EnabledState FROM Msvm_ComputerSystem");
+            // SELECT * rather than naming EnhancedSessionModeState: a host without it would refuse the query.
+            var query = new ObjectQuery("SELECT * FROM Msvm_ComputerSystem");
             using (var searcher = new ManagementObjectSearcher(scope, query))
             using (var results = searcher.Get())
             {
@@ -141,12 +163,32 @@ namespace Falconea.ViridianManager
                         if (!Guid.TryParse(name, out id)) continue;
 
                         ushort state = Convert.ToUInt16(mo["EnabledState"]);
-                        list.Add(new VmInfo { Id = id, WmiName = name, Name = (string)mo["ElementName"], State = state });
+                        list.Add(new VmInfo
+                        {
+                            Id = id,
+                            WmiName = name,
+                            Name = (string)mo["ElementName"],
+                            State = state,
+                            EnhancedModeState = EnhancedModeOf(mo),
+                        });
                     }
                 }
             }
             list.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase));
             return list;
+        }
+
+        private static ushort EnhancedModeOf(ManagementBaseObject vm)
+        {
+            try
+            {
+                object value = vm["EnhancedSessionModeState"];
+                return value == null ? (ushort)0 : Convert.ToUInt16(value);
+            }
+            catch (ManagementException)
+            {
+                return 0;   // not a property on this host
+            }
         }
 
         // ---------------- power ----------------

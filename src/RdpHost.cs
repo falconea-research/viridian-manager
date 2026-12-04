@@ -15,6 +15,8 @@ namespace Falconea.ViridianManager
         [DispId(2)] void OnConnected();
         [DispId(3)] void OnLoginComplete();
         [DispId(4)] void OnDisconnected(int discReason);
+        [DispId(5)] void OnEnterFullScreenMode();
+        [DispId(6)] void OnLeaveFullScreenMode();
         [DispId(10)] void OnFatalError(int errorCode);
         [DispId(12)] void OnRemoteDesktopSizeChange(int width, int height);
     }
@@ -37,6 +39,8 @@ namespace Falconea.ViridianManager
         public void OnConnected() { owner.RaiseConnected(); }
         public void OnLoginComplete() { }
         public void OnDisconnected(int discReason) { owner.RaiseDisconnected(discReason); }
+        public void OnEnterFullScreenMode() { owner.RaiseFullScreenChanged(true); }
+        public void OnLeaveFullScreenMode() { owner.RaiseFullScreenChanged(false); }
         public void OnFatalError(int errorCode) { owner.RaiseFatalError(errorCode); }
         public void OnRemoteDesktopSizeChange(int width, int height) { owner.RaiseDesktopSizeChanged(width, height); }
     }
@@ -55,6 +59,7 @@ namespace Falconea.ViridianManager
         public event Action<int> Disconnected;
         public event Action<int> FatalError;
         public event Action<int, int> DesktopSizeChanged;
+        public event Action<bool> FullScreenChanged;
 
         public RdpHost() : base(MsRdpClient9Clsid) { }
 
@@ -87,5 +92,6 @@ namespace Falconea.ViridianManager
         internal void RaiseDisconnected(int reason) { if (Disconnected != null) Disconnected(reason); }
         internal void RaiseFatalError(int code) { if (FatalError != null) FatalError(code); }
         internal void RaiseDesktopSizeChanged(int w, int h) { if (DesktopSizeChanged != null) DesktopSizeChanged(w, h); }
+        internal void RaiseFullScreenChanged(bool on) { if (FullScreenChanged != null) FullScreenChanged(on); }
     }
 }

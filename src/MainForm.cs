@@ -157,7 +157,7 @@ namespace Falconea.ViridianManager
 
             tips.SetToolTip(btnPower, "Start, shut down, restart, save, pause, turn off or reset the VM.\nRight-click a VM in the list for the same actions.");
             tips.SetToolTip(btnCheckpoints, "Take a checkpoint, revert to the current one, or apply, rename or delete any of the VM's checkpoints.");
-            tips.SetToolTip(btnConsole, "The VM's console connection: enhanced session, reconnect, disconnect.");
+            tips.SetToolTip(btnConsole, "The VM's console: full screen, enhanced session, reconnect, disconnect.");
             tips.SetToolTip(btnCtrlAltDel, "Send Ctrl+Alt+Del to the VM (or press Ctrl+Alt+End while the console has focus).");
             tips.SetToolTip(btnTypeClipboard, "Type the clipboard text into the VM as keystrokes, using your keyboard layout\n(the VM should use the same layout). In an enhanced session, paste with Ctrl+V instead.");
             tips.SetToolTip(btnView, "Show or hide the VM list, split view, zoom to fit.");
@@ -848,8 +848,8 @@ namespace Falconea.ViridianManager
             btnPower.Enabled = has && doing == null;
             btnCheckpoints.Enabled = has && doing == null;
             btnConsole.Enabled = has;
-            btnCtrlAltDel.Enabled = live && !active.Enhanced;
-            btnTypeClipboard.Enabled = live && !active.Enhanced && !typing;
+            btnCtrlAltDel.Enabled = live && !active.IsEnhancedConnection;
+            btnTypeClipboard.Enabled = live && !active.IsEnhancedConnection && !typing;
         }
 
         // ---------------- header menus ----------------
@@ -865,19 +865,35 @@ namespace Falconea.ViridianManager
             return openMenu;
         }
 
-        /// <summary>The active VM's console connection: enhanced session, reconnect, disconnect.</summary>
+        /// <summary>The active VM's console: full screen, enhanced session, reconnect, disconnect.</summary>
         private void ShowConsoleMenu()
         {
             if (active == null) return;
             VmSession target = active;
-            bool live = target.Vm.IsLive;
+            VmInfo vm = target.Vm;
+            bool live = vm.IsLive;
             ContextMenuStrip menu = NewMenu();
             menu.ShowCheckMargin = true;
 
-            ToolStripMenuItem enhanced = Item("Enhanced session", true, delegate { ToggleEnhanced(target); });
+            ToolStripMenuItem full = Item("Full screen", target.CanGoFullScreen, delegate { target.EnterFullScreen(); });
+            full.ToolTipText = "Show this console on the whole screen.\nCtrl+Alt+Break or the bar at the top of the screen brings it back.";
+            menu.Items.Add(full);
+            menu.Items.Add(new ToolStripSeparator());
+
+            // Hyper-V says whether the guest offers an enhanced session; asking for one while it doesn't
+            // shows the basic console until it does. Unticking is always possible.
+            ToolStripMenuItem enhanced = Item("Enhanced session", target.Enhanced || !vm.EnhancedForbidden, delegate { ToggleEnhanced(target); });
             enhanced.Checked = target.Enhanced;
-            enhanced.ToolTipText = "An RDP-based session with a shared clipboard, audio and a resolution that follows the window.\nNeeds guest support. Changing it reconnects the console; the choice is remembered for this VM.";
+            enhanced.ToolTipText = "An RDP-based session with a shared clipboard, audio and a resolution that follows the window.\nThe choice is remembered for this VM.";
             menu.Items.Add(enhanced);
+            string note = null;
+            if (vm.EnhancedForbidden)
+                note = "Not allowed by this host's Enhanced Session Mode Policy";
+            else if (!vm.EnhancedAvailable)
+                note = target.Enhanced ? "The guest doesn't offer it yet: basic console until it does" : "The guest doesn't offer it now";
+            else if (target.Enhanced && target.State == SessionState.Connected && !target.IsEnhancedConnection)
+                note = "It didn't start, so the basic console is shown";
+            if (note != null) menu.Items.Add(new ToolStripLabel(note) { Margin = new Padding(22, 0, 8, 4) });
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(Item("Reconnect", live && target.State != SessionState.Connecting, delegate { target.Connect(); }));
             menu.Items.Add(Item("Disconnect", target.State == SessionState.Connected, delegate { target.Disconnect(); }));
@@ -909,10 +925,10 @@ namespace Falconea.ViridianManager
         private void ToggleEnhanced(VmSession session)
         {
             if (session.IsDisposed) return;
-            session.Enhanced = !session.Enhanced;
-            if (session.Enhanced) settings.EnhancedVms.Add(session.Vm.Id);
+            bool on = !session.Enhanced;
+            if (on) settings.EnhancedVms.Add(session.Vm.Id);
             else settings.EnhancedVms.Remove(session.Vm.Id);
-            session.Connect();
+            session.SetEnhanced(on);   // reconnects only when that changes the kind of session open
             UpdateHeader();
         }
 
