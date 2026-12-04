@@ -31,13 +31,16 @@ namespace Falconea.ViridianManager
 
         private readonly string wmiHost;
         private readonly string rdpServer;
+        private readonly string hostKey;     // which host this window shows (see HostKeyOf)
+        private bool hostRecorded;           // a remote host goes into the recent hosts once its VMs have been read
         private readonly Dictionary<Guid, VmSession> sessions = new Dictionary<Guid, VmSession>();
         private readonly List<VmSession> shown = new List<VmSession>();   // sessions on screen, in tile order
 
-        private readonly AppSettings settings = AppSettings.Load();
+        private readonly AppSettings settings = AppSettings.Shared;
         private readonly ToolTip tips = new ToolTip();
         private readonly ListBox vmList;
         private readonly Label sidebarStatus;
+        private readonly Label hostButton;
         private readonly Panel content;
         private readonly Panel placeholder;          // the console area when no console is shown
         private readonly Label placeholderText;
@@ -97,9 +100,12 @@ namespace Falconea.ViridianManager
         private bool loaded;          // the first refresh has finished
         private string hostError;     // why the last refresh failed, or null
 
-        public MainForm(string host)
+        /// <summary>A window on one Hyper-V host (null: this computer). <paramref name="near"/>: open beside that window.</summary>
+        public MainForm(string host, Form near)
         {
-            bool local = string.IsNullOrEmpty(host);
+            hostKey = HostKeyOf(host);
+            bool local = hostKey.Length == 0;
+            if (!local) host = host.Trim();
             wmiHost = local ? "." : host;
             rdpServer = local ? "localhost" : host;
 
@@ -110,7 +116,7 @@ namespace Falconea.ViridianManager
             AutoScaleMode = AutoScaleMode.Dpi;
             MinimumSize = new Size(800, 500);
             BackColor = SidebarBack;
-            PlaceWindow();
+            PlaceWindow(near);
 
             nameFont = new Font("Segoe UI Semibold", 10f);
             subFont = new Font("Segoe UI", 8.25f);
@@ -251,6 +257,22 @@ namespace Falconea.ViridianManager
             versionLabel.Click += delegate { ShowAbout(); };
             tips.SetToolTip(versionLabel, Brand.NameAndVersion + " — click for details");
             sidebarTitle.Controls.Add(versionLabel);
+
+            // Which host the list shows; a click opens another one (in its own window) or a recent one.
+            hostButton = new Label
+            {
+                Dock = DockStyle.Top,
+                Height = 22,
+                Text = "on " + HostName + " ▾",
+                ForeColor = Link,
+                Font = subFont,
+                TextAlign = ContentAlignment.TopLeft,
+                Padding = new Padding(14, 0, 0, 0),
+                Cursor = Cursors.Hand,
+                UseMnemonic = false,
+            };
+            hostButton.Click += delegate { ShowHostMenu(); };
+            tips.SetToolTip(hostButton, "Open another Hyper-V host, each in its own window (Ctrl+O).");
             sidebarStatus = new Label
             {
                 Dock = DockStyle.Bottom,
@@ -289,7 +311,9 @@ namespace Falconea.ViridianManager
             tips.SetToolTip(chkStopped, "List VMs that are off or saved too, so they can be started from here.");
 
             sidebar = new Panel { Dock = DockStyle.Left, Width = Math.Max(150, Math.Min(settings.SidebarWidth, 800)), BackColor = SidebarBack };
+            // Top-docked controls dock in reverse order of adding: the title ends up on top, the host below it.
             sidebar.Controls.Add(vmList);
+            sidebar.Controls.Add(hostButton);
             sidebar.Controls.Add(sidebarTitle);
             sidebar.Controls.Add(chkStopped);
             sidebar.Controls.Add(sidebarStatus);
@@ -358,6 +382,9 @@ namespace Falconea.ViridianManager
                 case Keys.Control | Keys.B:
                     SetMenuVisible(!sidebarShown);
                     return true;
+                case Keys.Control | Keys.O:
+                    AskHost();
+                    return true;
                 case Keys.Control | Keys.Shift | Keys.V:
                     if (btnTypeClipboard.Enabled) OnTypeClipboard(btnTypeClipboard, EventArgs.Empty);
                     return true;
@@ -395,10 +422,21 @@ namespace Falconea.ViridianManager
         /// <summary>
         /// Puts the window where it was last time. The first time, or when that place is on no screen
         /// now, it opens at 1440×920 (smaller where the screen is) in the middle of the screen under the mouse.
+        /// A window opened from another one (another host) opens a little below and right of it.
         /// </summary>
-        private void PlaceWindow()
+        private void PlaceWindow(Form near)
         {
             StartPosition = FormStartPosition.Manual;
+            if (near != null)
+            {
+                Rectangle from = near.WindowState == FormWindowState.Normal ? near.Bounds : near.RestoreBounds;
+                from.Offset(32, 32);
+                if (IsOnScreen(from))
+                {
+                    Bounds = from;
+                    return;
+                }
+            }
             Rectangle saved = settings.WindowBounds;
             if (!saved.IsEmpty && IsOnScreen(saved))
             {
@@ -496,6 +534,11 @@ namespace Falconea.ViridianManager
                 if (IsDisposed) return;
                 loaded = true;
                 hostError = null;
+                if (!hostRecorded && hostKey.Length > 0)
+                {
+                    hostRecorded = true;
+                    settings.AddRecentHost(wmiHost);
+                }
                 MergeVms(all);
                 int live = all.Count(v => v.IsLive);
                 sidebarStatus.ForeColor = TextDim;
@@ -814,6 +857,64 @@ namespace Falconea.ViridianManager
         private string HostName
         {
             get { return wmiHost == "." ? "this computer" : wmiHost; }
+        }
+
+        /// <summary>Which host this window shows, as <see cref="HostKeyOf"/> gives it.</summary>
+        internal string HostKey
+        {
+            get { return hostKey; }
+        }
+
+        /// <summary>
+        /// A host's identity for "is a window open on it already": empty for this computer (however it
+        /// is named), otherwise the name in capitals.
+        /// </summary>
+        internal static string HostKeyOf(string host)
+        {
+            if (string.IsNullOrWhiteSpace(host)) return "";
+            string h = host.Trim();
+            if (h == "." || string.Equals(h, "localhost", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(h, Environment.MachineName, StringComparison.OrdinalIgnoreCase))
+                return "";
+            return h.ToUpperInvariant();
+        }
+
+        /// <summary>This computer, the hosts opened lately, and another one: each opens in its own window.</summary>
+        private void ShowHostMenu()
+        {
+            ContextMenuStrip menu = NewMenu();
+            menu.ShowCheckMargin = true;
+
+            ToolStripMenuItem local = Item("This computer", true, delegate { Program.OpenWindow(null, this); });
+            local.Checked = hostKey.Length == 0;
+            menu.Items.Add(local);
+            foreach (string recent in settings.RecentHosts)
+            {
+                string h = recent;
+                ToolStripMenuItem item = Item(h, true, delegate { Program.OpenWindow(h, this); });
+                item.Checked = HostKeyOf(h) == hostKey;
+                menu.Items.Add(item);
+            }
+            menu.Items.Add(new ToolStripSeparator());
+            ToolStripMenuItem other = Item("Open another host…", true, delegate { AskHost(); });
+            other.ShortcutKeyDisplayString = "Ctrl+O";
+            menu.Items.Add(other);
+            if (settings.RecentHosts.Count > 0)
+                menu.Items.Add(Item("Forget recent hosts", true, delegate { settings.RecentHosts.Clear(); settings.Save(); }));
+            menu.Show(hostButton, new Point(10, hostButton.Height));
+        }
+
+        /// <summary>Asks for a host's name and opens it in a new window.</summary>
+        private void AskHost()
+        {
+            string name = TextPrompt.Ask(this, "Open Hyper-V host", "Name or address of the Hyper-V host (it opens in a new window):", "", 253);
+            if (name == null) return;
+            if (Uri.CheckHostName(name) == UriHostNameType.Unknown)
+            {
+                DarkDialog.Show(this, "“" + name + "” isn't a host name or address.", "Use a computer name (HV-HOST01), a DNS name or an IP address.", DialogKind.Warning);
+                return;
+            }
+            Program.OpenWindow(name, this);
         }
 
         /// <summary>Picks the column count that gives the largest 4:3 consoles; a short last row is stretched.</summary>

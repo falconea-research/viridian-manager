@@ -11,12 +11,22 @@ using System.Linq;
 namespace Falconea.ViridianManager
 {
     /// <summary>
-    /// What the app remembers between runs: the window, the VM list, the view options and which VMs
-    /// use an enhanced session. Kept as key=value lines in %APPDATA%\falconea\Viridian Manager\settings.ini.
-    /// A missing or damaged file gives the defaults; a file that can't be written is left as it is.
+    /// What the app remembers between runs: the window, the VM list, the view options, which VMs use
+    /// an enhanced session and the Hyper-V hosts opened lately. Kept as key=value lines in
+    /// %APPDATA%\falconea\Viridian Manager\settings.ini. A missing or damaged file gives the defaults;
+    /// a file that can't be written is left as it is. All windows share one instance (<see cref="Shared"/>).
     /// </summary>
     internal sealed class AppSettings
     {
+        private const int MaxRecentHosts = 8;
+        private static AppSettings shared;
+
+        /// <summary>The settings every window reads and changes, loaded once.</summary>
+        public static AppSettings Shared
+        {
+            get { return shared ?? (shared = Load()); }
+        }
+
         public Rectangle WindowBounds = Rectangle.Empty;   // the window's normal (not maximized) bounds
         public bool Maximized;
         public int SidebarWidth = 260;
@@ -24,6 +34,16 @@ namespace Falconea.ViridianManager
         public bool ZoomToFit;
         public bool ShowStopped;
         public readonly HashSet<Guid> EnhancedVms = new HashSet<Guid>();
+        public readonly List<string> RecentHosts = new List<string>();   // remote hosts, most recent first
+
+        /// <summary>Puts a remote host first in the recent hosts and saves.</summary>
+        public void AddRecentHost(string host)
+        {
+            RecentHosts.RemoveAll(h => string.Equals(h, host, StringComparison.OrdinalIgnoreCase));
+            RecentHosts.Insert(0, host);
+            if (RecentHosts.Count > MaxRecentHosts) RecentHosts.RemoveRange(MaxRecentHosts, RecentHosts.Count - MaxRecentHosts);
+            Save();
+        }
 
         private static string FilePath
         {
@@ -76,6 +96,7 @@ namespace Falconea.ViridianManager
                 "ZoomToFit=" + Bool(ZoomToFit),
                 "ShowStopped=" + Bool(ShowStopped),
                 "EnhancedVms=" + string.Join(",", EnhancedVms.Select(id => id.ToString("D"))),
+                "RecentHosts=" + string.Join(",", RecentHosts),
             };
             try
             {
@@ -102,6 +123,16 @@ namespace Falconea.ViridianManager
                 case "SidebarVisible": SidebarVisible = ParseBool(value); break;
                 case "ZoomToFit": ZoomToFit = ParseBool(value); break;
                 case "ShowStopped": ShowStopped = ParseBool(value); break;
+                case "RecentHosts":
+                {
+                    foreach (string part in value.Split(','))
+                    {
+                        string host = part.Trim();
+                        if (host.Length > 0 && Uri.CheckHostName(host) != UriHostNameType.Unknown && RecentHosts.Count < MaxRecentHosts)
+                            RecentHosts.Add(host);
+                    }
+                    break;
+                }
                 case "EnhancedVms":
                 {
                     foreach (string part in value.Split(','))
