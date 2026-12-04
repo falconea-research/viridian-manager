@@ -60,7 +60,8 @@ namespace Falconea.ViridianManager
         private bool fullScreen;
         private bool userDisconnected;      // the connection was closed on purpose: don't reopen it
         private int reconnectAttempts;
-        private DateTime? reconnectAt;      // a dropped connection: reopen it at the first refresh after this that finds the VM running
+        private DateTime? reconnectAt;      // open the console at the first refresh after this that finds the VM ready (see UpdateVm)
+        private DateTime liveSince;         // when this session saw the VM start
 
         // RDP controls whose connection attempt was abandoned while it was still under way, kept
         // (hidden) until the attempt ends on its own; see Discard.
@@ -103,7 +104,7 @@ namespace Falconea.ViridianManager
                     case SessionState.Connected:
                         return enhancedConnection ? "connected (enhanced)" : enhanced ? "connected (basic)" : "connected";
                     case SessionState.Disconnected: return reconnectAt.HasValue ? "reconnecting…" : "disconnected";
-                    default: return vm.IsLive ? "not connected" : vm.StateText.ToLowerInvariant();
+                    default: return !vm.IsLive ? vm.StateText.ToLowerInvariant() : reconnectAt.HasValue ? "connects when ready" : "not connected";
                 }
             }
         }
@@ -257,8 +258,12 @@ namespace Falconea.ViridianManager
             }
             else if (!wasLive && vm.IsLive)
             {
-                if (Visible) Connect();
-                else SetState(SessionState.Idle, "Not connected.");
+                // Starting, or being restored from its saved state: Hyper-V refuses a console until the VM
+                // runs and the start has finished, so one on screen opens then (below), not now.
+                reconnectAttempts = 0;
+                liveSince = DateTime.UtcNow;
+                if (Visible) reconnectAt = DateTime.UtcNow;
+                SetState(SessionState.Idle, Visible ? vm.Name + " is starting…" : "Not connected.");
             }
             else if (!vm.IsLive && StatusText != StoppedText())
             {
@@ -268,11 +273,20 @@ namespace Falconea.ViridianManager
             {
                 Open();
             }
-            else if (reconnectAt.HasValue && State == SessionState.Disconnected && DateTime.UtcNow >= reconnectAt.Value
-                     && vm.IsRunning && !busy)
+
+            // A console waiting to be opened (the VM was starting) or reopened (its connection dropped),
+            // once its delay is over: when the VM runs and nothing is being done to it.
+            if (reconnectAt.HasValue && (State == SessionState.Idle || State == SessionState.Disconnected)
+                && DateTime.UtcNow >= reconnectAt.Value && IsReady)
             {
                 Open();
             }
+        }
+
+        /// <summary>The VM runs and no operation (a start, a save, a checkpoint) is under way on it: Hyper-V lets its console connect.</summary>
+        private bool IsReady
+        {
+            get { return vm.IsRunning && !busy; }
         }
 
         private string StoppedText()
@@ -439,7 +453,7 @@ namespace Falconea.ViridianManager
 
             // An enhanced session that never came up (the guest wasn't ready after all): show the basic
             // console instead, at once. The enhanced one is tried again when Hyper-V next says it's offered.
-            if (!wasConnected && enhancedConnection && !userDisconnected && vm.IsRunning && !busy)
+            if (!wasConnected && enhancedConnection && !userDisconnected && IsReady)
             {
                 enhancedFailed = true;
                 SetState(SessionState.Connecting, "The enhanced session didn't start. Connecting to the basic console…");
@@ -470,7 +484,11 @@ namespace Falconea.ViridianManager
         private bool ShouldReconnect(int reason, int extended, bool wasConnected)
         {
             if (userDisconnected || !vm.IsLive) return false;
-            if (!wasConnected && reconnectAttempts == 0) return false;
+            // A first attempt that never came up is retried only when the VM wasn't ready for it: still
+            // starting or being restored (also by another tool, which shows only as a recent start).
+            // To a VM that was ready, it would only fail again.
+            bool justStarted = DateTime.UtcNow - liveSince < TimeSpan.FromMinutes(1);
+            if (!wasConnected && reconnectAttempts == 0 && IsReady && !justStarted) return false;
             if (reconnectAttempts >= ReconnectDelays.Length) return false;
             if (reason == 1) return false;   // disconnected on this side (the full-screen bar's close button)
             switch (extended)
