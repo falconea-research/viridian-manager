@@ -55,6 +55,8 @@ namespace Falconea.ViridianManager
         private readonly Button btnView;
         private readonly CheckBox chkStopped;
         private readonly Dictionary<Guid, string> busy = new Dictionary<Guid, string>();   // VM -> what is being done to it
+        private readonly Dictionary<Guid, int> progress = new Dictionary<Guid, int>();     // VM -> how far that has got (%)
+        private readonly string baseTitle;                                                  // the window's title without a VM
         private List<VmInfo> latest = new List<VmInfo>();                                 // every VM, from the last refresh
         private ContextMenuStrip openMenu;
         private readonly Timer refreshTimer;
@@ -86,6 +88,9 @@ namespace Falconea.ViridianManager
         private bool zoomToFit;
         private bool sidebarShown = true;
         private bool typing;
+        private VmSession typingTarget;     // the VM the clipboard is being typed into
+        private int typingPercent;
+        private System.Threading.CancellationTokenSource typingCancel;
         private bool refreshing;
         private bool refreshAgain;
         private bool suppressSelection;
@@ -98,7 +103,8 @@ namespace Falconea.ViridianManager
             wmiHost = local ? "." : host;
             rdpServer = local ? "localhost" : host;
 
-            Text = Brand.ProductName + (local ? "" : " — " + host);
+            baseTitle = Brand.ProductName + (local ? "" : " — " + host);
+            Text = baseTitle;
             if (Brand.AppIcon != null) Icon = Brand.AppIcon;
             Font = new Font("Segoe UI", 9f);
             AutoScaleMode = AutoScaleMode.Dpi;
@@ -159,7 +165,7 @@ namespace Falconea.ViridianManager
             tips.SetToolTip(btnCheckpoints, "Take a checkpoint, revert to the current one, or apply, rename or delete any of the VM's checkpoints.");
             tips.SetToolTip(btnConsole, "The VM's console: full screen, enhanced session, reconnect, disconnect.");
             tips.SetToolTip(btnCtrlAltDel, "Send Ctrl+Alt+Del to the VM (or press Ctrl+Alt+End while the console has focus).");
-            tips.SetToolTip(btnTypeClipboard, "Type the clipboard text into the VM as keystrokes, using your keyboard layout\n(the VM should use the same layout). In an enhanced session, paste with Ctrl+V instead.");
+            tips.SetToolTip(btnTypeClipboard, "Type the clipboard text into the VM as keystrokes, using your keyboard layout\n(the VM should use the same layout). In an enhanced session, paste with Ctrl+V instead.\nWhile it types, the button stops it. Shortcut: Ctrl+Shift+V.");
             tips.SetToolTip(btnView, "Show or hide the VM list, split view, zoom to fit.");
 
             var headerLeft = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, BackColor = HeaderBack };
@@ -266,6 +272,7 @@ namespace Falconea.ViridianManager
                 Padding = new Padding(0, 7, 10, 0),
             };
             refreshLink.LinkClicked += delegate { RefreshVms(); };
+            tips.SetToolTip(refreshLink, "Read the VMs again now (F5).");
             sidebarStatus.Controls.Add(refreshLink);
 
             chkStopped = new DarkCheckBox
@@ -332,6 +339,57 @@ namespace Falconea.ViridianManager
         {
             base.OnHandleCreated(e);
             Brand.ApplyTitleBar(this);
+        }
+
+        /// <summary>
+        /// Keyboard shortcuts. They work while the keyboard is in the VM list or the header: a console
+        /// sends every key to its VM (click the list first to use them).
+        /// </summary>
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            switch (keyData)
+            {
+                case Keys.F5:
+                    RefreshVms();
+                    return true;
+                case Keys.F11:
+                    if (active != null) active.EnterFullScreen();
+                    return true;
+                case Keys.Control | Keys.B:
+                    SetMenuVisible(!sidebarShown);
+                    return true;
+                case Keys.Control | Keys.Shift | Keys.V:
+                    if (btnTypeClipboard.Enabled) OnTypeClipboard(btnTypeClipboard, EventArgs.Empty);
+                    return true;
+            }
+            Keys key = keyData & Keys.KeyCode;
+            if ((keyData & Keys.Modifiers) == Keys.Control && key >= Keys.D1 && key <= Keys.D9)
+            {
+                SelectVmAt(key - Keys.D1);
+                return true;
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        /// <summary>Ctrl+1…9: opens the list's first to ninth VM, or in split view adds it to the grid (or makes its tile active).</summary>
+        private void SelectVmAt(int index)
+        {
+            if (index < 0 || index >= vmList.Items.Count) return;
+            if (!splitView)
+            {
+                if (vmList.SelectedIndex != index) vmList.SelectedIndex = index;   // OnVmSelected opens it
+                else if (active != null) BeginInvoke((Action)active.FocusConsole);
+                return;
+            }
+            var vm = (VmInfo)vmList.Items[index];
+            VmSession session;
+            if (sessions.TryGetValue(vm.Id, out session) && shown.Contains(session))
+            {
+                SetActive(session);
+                BeginInvoke((Action)session.FocusConsole);
+            }
+            else ToggleInSplit(vm);
+            SyncListSelection();
         }
 
         /// <summary>
@@ -835,12 +893,14 @@ namespace Falconea.ViridianManager
         {
             bool has = active != null;
             headerTitle.Text = has ? active.Vm.Name : splitView ? "Split view" : "No VM selected";
-            string doing = null;
-            if (has) busy.TryGetValue(active.Vm.Id, out doing);
+            Text = has ? active.Vm.Name + " — " + baseTitle : baseTitle;   // the taskbar and Alt+Tab name the VM
+            string doing = has ? BusyText(active.Vm.Id) : null;
             string status = !has ? ""
-                : doing != null ? doing + "…" + (active.Vm.IsLive ? " · " + active.ShortStatus : "")
+                : doing != null ? doing + (active.Vm.IsLive ? " · " + active.ShortStatus : "")
                 : active.Vm.IsLive ? active.Vm.StateText + " · " + active.ShortStatus
                 : active.Vm.StateText;
+            if (typing && typingTarget == active)
+                status = "Typing the clipboard… " + typingPercent + "%" + (status.Length > 0 ? " · " + status : "");
             if (splitView) status += (status.Length > 0 ? "   |   " : "") + shown.Count + " in split view";
             headerStatus.Text = status;
 
@@ -849,7 +909,9 @@ namespace Falconea.ViridianManager
             btnCheckpoints.Enabled = has && doing == null;
             btnConsole.Enabled = has;
             btnCtrlAltDel.Enabled = live && !active.IsEnhancedConnection;
-            btnTypeClipboard.Enabled = live && !active.IsEnhancedConnection && !typing;
+            // While typing, the button stops it (whichever VM it types into).
+            btnTypeClipboard.Text = typing ? "Stop typing" : "Type clipboard";
+            btnTypeClipboard.Enabled = typing || (live && !active.IsEnhancedConnection);
         }
 
         // ---------------- header menus ----------------
@@ -876,6 +938,7 @@ namespace Falconea.ViridianManager
             menu.ShowCheckMargin = true;
 
             ToolStripMenuItem full = Item("Full screen", target.CanGoFullScreen, delegate { target.EnterFullScreen(); });
+            full.ShortcutKeyDisplayString = "F11";
             full.ToolTipText = "Show this console on the whole screen.\nCtrl+Alt+Break or the bar at the top of the screen brings it back.";
             menu.Items.Add(full);
             menu.Items.Add(new ToolStripSeparator());
@@ -907,6 +970,7 @@ namespace Falconea.ViridianManager
             menu.ShowCheckMargin = true;
 
             ToolStripMenuItem list = Item("Show VM list", true, delegate { SetMenuVisible(!sidebarShown); });
+            list.ShortcutKeyDisplayString = "Ctrl+B";
             list.Checked = sidebarShown;
             list.ToolTipText = "Untick to hide the VM list and give the consoles the full window width.";
             ToolStripMenuItem split = Item("Split view", true, delegate { SetSplitView(!splitView); });
@@ -1001,35 +1065,35 @@ namespace Falconea.ViridianManager
             items.Add(Item("Start", idle && vm.IsStopped, delegate { StartVm(vm); }));
             items.Add(Item("Shut down…", idle && vm.IsRunning, delegate
             {
-                if (Confirm("Shut down " + vm.Name + "?\n\nThe guest is asked to shut down; programs with unsaved work are closed."))
-                    Operate(vm, "Shutting down", "shut down", (h, n) => HyperV.ShutDown(h, n, false));
+                if (Confirm("Shut down " + vm.Name + "?", "The guest is asked to shut down; programs with unsaved work are closed.", "Shut down"))
+                    Operate(vm, "Shutting down", "shut down", (h, n, p) => HyperV.ShutDown(h, n, false));
             }));
             items.Add(Item("Restart…", idle && vm.IsRunning, delegate
             {
-                if (Confirm("Restart " + vm.Name + "?\n\nThe guest is asked to restart; programs with unsaved work are closed."))
-                    Operate(vm, "Restarting", "restart", (h, n) => HyperV.ShutDown(h, n, true));
+                if (Confirm("Restart " + vm.Name + "?", "The guest is asked to restart; programs with unsaved work are closed.", "Restart"))
+                    Operate(vm, "Restarting", "restart", (h, n, p) => HyperV.ShutDown(h, n, true));
             }));
             items.Add(new ToolStripSeparator());
             items.Add(Item("Save", idle && (vm.IsRunning || vm.IsPaused), delegate
             {
-                Operate(vm, "Saving", "save", (h, n) => HyperV.Save(h, n));
+                Operate(vm, "Saving", "save", (h, n, p) => HyperV.Save(h, n, p));
             }));
             if (vm.IsPaused)
-                items.Add(Item("Resume", idle, delegate { Operate(vm, "Resuming", "resume", (h, n) => HyperV.Resume(h, n)); }));
+                items.Add(Item("Resume", idle, delegate { Operate(vm, "Resuming", "resume", (h, n, p) => HyperV.Resume(h, n, p)); }));
             else
-                items.Add(Item("Pause", idle && vm.IsRunning, delegate { Operate(vm, "Pausing", "pause", (h, n) => HyperV.Pause(h, n)); }));
+                items.Add(Item("Pause", idle && vm.IsRunning, delegate { Operate(vm, "Pausing", "pause", (h, n, p) => HyperV.Pause(h, n, p)); }));
             items.Add(new ToolStripSeparator());
             items.Add(Item(vm.IsSaved ? "Turn off (delete saved state)…" : "Turn off…", idle && (vm.IsLive || vm.IsSaved), delegate
             {
-                string what = vm.IsSaved
-                    ? "Delete the saved state of " + vm.Name + "?\n\nThe VM stays off and boots from scratch when it is next started."
-                    : "Turn off " + vm.Name + "?\n\nThis is pulling the power cord: anything unsaved in the guest is lost.";
-                if (Confirm(what)) Operate(vm, "Turning off", "turn off", (h, n) => HyperV.TurnOff(h, n));
+                bool confirmed = vm.IsSaved
+                    ? Confirm("Delete the saved state of " + vm.Name + "?", "The VM stays off and boots from scratch when it is next started.", "Delete saved state")
+                    : Confirm("Turn off " + vm.Name + "?", "This is pulling the power cord: anything unsaved in the guest is lost.", "Turn off");
+                if (confirmed) Operate(vm, "Turning off", "turn off", (h, n, p) => HyperV.TurnOff(h, n, p));
             }));
             items.Add(Item("Reset…", idle && vm.IsRunning, delegate
             {
-                if (Confirm("Reset " + vm.Name + "?\n\nThe VM restarts at once, like pressing a reset button: anything unsaved in the guest is lost."))
-                    Operate(vm, "Resetting", "reset", (h, n) => HyperV.Reset(h, n));
+                if (Confirm("Reset " + vm.Name + "?", "The VM restarts at once, like pressing a reset button: anything unsaved in the guest is lost.", "Reset"))
+                    Operate(vm, "Resetting", "reset", (h, n, p) => HyperV.Reset(h, n, p));
             }));
         }
 
@@ -1073,8 +1137,8 @@ namespace Falconea.ViridianManager
 
         private void StartVm(VmInfo vm)
         {
-            if (vm.IsPaused) Operate(vm, "Resuming", "resume", (h, n) => HyperV.Resume(h, n));
-            else Operate(vm, "Starting", "start", (h, n) => HyperV.Start(h, n));
+            if (vm.IsPaused) Operate(vm, "Resuming", "resume", (h, n, p) => HyperV.Resume(h, n, p));
+            else Operate(vm, "Starting", "start", (h, n, p) => HyperV.Start(h, n, p));
         }
 
         private void TakeCheckpoint(VmInfo vm)
@@ -1082,26 +1146,28 @@ namespace Falconea.ViridianManager
             string name = TextPrompt.Ask(this, "Take checkpoint", "Name of the new checkpoint of " + vm.Name + ":",
                 vm.Name + " - (" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + ")", 100);
             if (name == null) return;
-            Operate(vm, "Taking checkpoint", "take a checkpoint of", (h, n) => HyperV.CreateCheckpoint(h, n, name));
+            Operate(vm, "Taking checkpoint", "take a checkpoint of", (h, n, p) => HyperV.CreateCheckpoint(h, n, name, p));
         }
 
         private void ApplyCheckpoint(VmInfo vm, CheckpointInfo cp, bool revert)
         {
             // A VM running now is turned off to apply the checkpoint and started again after it.
             bool restart = vm.IsLive;
-            string text = (revert ? "Revert " + vm.Name + " to its current checkpoint “" + cp.Name + "”" : "Apply checkpoint “" + cp.Name + "” to " + vm.Name) +
-                          (cp.Created == DateTime.MinValue ? "" : " (taken " + cp.Created.ToString("g") + ")") + "?\n\n" +
-                          "Everything that happened in the VM since then is lost, unless you take a checkpoint of it first." +
-                          (restart ? "\n\nThe VM is turned off to apply it and started again afterwards." : "");
-            if (!Confirm(text)) return;
-            Operate(vm, "Applying checkpoint", "apply the checkpoint to", (h, n) => HyperV.ApplyCheckpoint(h, n, cp.Path, restart));
+            string heading = revert
+                ? "Revert " + vm.Name + " to its current checkpoint “" + cp.Name + "”?"
+                : "Apply checkpoint “" + cp.Name + "” to " + vm.Name + "?";
+            string details = (cp.Created == DateTime.MinValue ? "" : "It was taken " + cp.Created.ToString("g") + ". ") +
+                             "Everything that happened in the VM since then is lost, unless you take a checkpoint of it first." +
+                             (restart ? "\n\nThe VM is turned off to apply it and started again afterwards." : "");
+            if (!Confirm(heading, details, revert ? "Revert" : "Apply")) return;
+            Operate(vm, "Applying checkpoint", "apply the checkpoint to", (h, n, p) => HyperV.ApplyCheckpoint(h, n, cp.Path, restart, p));
         }
 
         private void RenameCheckpoint(VmInfo vm, CheckpointInfo cp)
         {
             string name = TextPrompt.Ask(this, "Rename checkpoint", "New name of the checkpoint of " + vm.Name + ":", cp.Name, 100);
             if (name == null || name == cp.Name) return;
-            Operate(vm, "Renaming checkpoint", "rename the checkpoint of", (h, n) => HyperV.RenameCheckpoint(h, cp.Path, name));
+            Operate(vm, "Renaming checkpoint", "rename the checkpoint of", (h, n, p) => HyperV.RenameCheckpoint(h, cp.Path, name));
         }
 
         private void DeleteCheckpoint(VmInfo vm, CheckpointInfo cp, List<CheckpointInfo> list, bool withSubtree)
@@ -1116,29 +1182,32 @@ namespace Falconea.ViridianManager
                 int n = below.Count - 1;
                 scope += " and the " + n + " checkpoint" + (n == 1 ? "" : "s") + " taken from it";
             }
-            string text = "Delete " + scope + " of " + vm.Name + "?\n\n" +
-                          "The VM itself is not changed; Hyper-V merges the checkpoint's disk in the background. This cannot be undone.";
-            if (!Confirm(text)) return;
-            Operate(vm, "Deleting checkpoint", "delete the checkpoint of", (h, n) => HyperV.DeleteCheckpoint(h, cp.Path, withSubtree));
+            if (!Confirm("Delete " + scope + " of " + vm.Name + "?",
+                    "The VM itself is not changed; Hyper-V merges the checkpoint's disk in the background. This cannot be undone.", "Delete"))
+                return;
+            Operate(vm, "Deleting checkpoint", "delete the checkpoint of", (h, n, p) => HyperV.DeleteCheckpoint(h, cp.Path, withSubtree, p));
         }
 
         /// <summary>
-        /// Runs an operation on a VM off the UI thread. While it runs the VM shows what is being done
-        /// to it and its menus wait; a failure is said in a message naming the VM.
+        /// Runs an operation on a VM off the UI thread. While it runs the VM shows what is being done to it,
+        /// with the percentage Hyper-V reports, and its menus wait; a failure is said in a message naming the VM.
+        /// The work gets the host, the VM's WMI name and where to report its progress.
         /// </summary>
-        private async void Operate(VmInfo vm, string doing, string failVerb, Action<string, string> work)
+        private async void Operate(VmInfo vm, string doing, string failVerb, Action<string, string, IProgress<int>> work)
         {
             if (busy.ContainsKey(vm.Id)) return;
             SetBusy(vm.Id, doing);
             string host = wmiHost, name = vm.WmiName;
+            Guid id = vm.Id;
+            var reporter = new Progress<int>(percent => SetProgress(id, percent));   // reports arrive on this thread
             try
             {
-                await Task.Run(() => work(host, name));
+                await Task.Run(() => work(host, name, reporter));
             }
             catch (Exception ex)
             {
                 if (!IsDisposed)
-                    MessageBox.Show(this, "Could not " + failVerb + " " + vm.Name + ":\n" + ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    DarkDialog.Show(this, "Could not " + failVerb + " " + vm.Name + ".", ex.Message, DialogKind.Warning);
             }
             finally
             {
@@ -1154,21 +1223,40 @@ namespace Falconea.ViridianManager
         {
             if (doing == null) busy.Remove(id);
             else busy[id] = doing;
+            progress.Remove(id);
             VmSession s;
             if (sessions.TryGetValue(id, out s)) s.Busy = doing != null;
             vmList.Invalidate();
             UpdateHeader();
         }
 
-        private void ShowAbout()
+        private void SetProgress(Guid id, int percent)
         {
-            MessageBox.Show(this, Brand.ProductName + "\n\n" + Brand.BuildDetails + "\n\nHyper-V host: " + HostName,
-                "About " + Brand.ProductName, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            if (IsDisposed || !busy.ContainsKey(id)) return;   // a late report for an operation that has ended
+            progress[id] = percent;
+            vmList.Invalidate();
+            if (active != null && active.Vm.Id == id) UpdateHeader();
         }
 
-        private bool Confirm(string text)
+        /// <summary>What is being done to a VM, as its list row and the header say it ("Applying checkpoint… 45%"), or null.</summary>
+        private string BusyText(Guid id)
         {
-            return MessageBox.Show(this, text, Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+            string doing;
+            if (!busy.TryGetValue(id, out doing)) return null;
+            int percent;
+            bool partway = progress.TryGetValue(id, out percent) && percent > 0 && percent < 100;
+            return doing + "…" + (partway ? " " + percent + "%" : "");
+        }
+
+        private void ShowAbout()
+        {
+            DarkDialog.Show(this, Brand.ProductName, Brand.BuildDetails + "\n\nHyper-V host: " + HostName, DialogKind.Information);
+        }
+
+        /// <summary>Asks before an action that loses something; Cancel is the default.</summary>
+        private bool Confirm(string heading, string details, string action)
+        {
+            return DarkDialog.Confirm(this, heading, details, action, true);
         }
 
         private static ToolStripMenuItem Item(string text, bool enabled, EventHandler onClick)
@@ -1199,14 +1287,23 @@ namespace Falconea.ViridianManager
             }
             catch (Exception ex)
             {
-                MessageBox.Show(this, "Could not send Ctrl+Alt+Del:\n" + ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                DarkDialog.Show(this, "Could not send Ctrl+Alt+Del.", ex.Message, DialogKind.Warning);
             }
             target.FocusConsole();
         }
 
+        /// <summary>
+        /// Types the clipboard text into the active VM. While it types, the same button (or shortcut)
+        /// stops it; what has been typed by then stays typed. The header shows how far it has got.
+        /// </summary>
         private async void OnTypeClipboard(object sender, EventArgs e)
         {
-            if (active == null || typing) return;
+            if (typing)
+            {
+                if (typingCancel != null) typingCancel.Cancel();
+                return;
+            }
+            if (active == null || !active.Vm.IsLive || active.IsEnhancedConnection) return;
 
             string text = null;
             try
@@ -1216,37 +1313,49 @@ namespace Falconea.ViridianManager
             catch (ExternalException) { }
             if (string.IsNullOrEmpty(text))
             {
-                MessageBox.Show(this, "The clipboard doesn't contain any text.", Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                DarkDialog.Show(this, "The clipboard doesn't contain any text.", null, DialogKind.Information);
                 return;
             }
             if (text.Length > 2000 &&
-                MessageBox.Show(this, "The clipboard contains " + text.Length + " characters. Type all of them into " + active.Vm.Name + "?",
-                    Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+                !DarkDialog.Confirm(this, "Type " + text.Length + " characters into " + active.Vm.Name + "?",
+                    "That takes a while. Stop typing (the same button) stops it; what has been typed by then stays.", "Type", false))
                 return;
 
             VmSession target = active;
-            string vmName = target.Vm.WmiName;
+            string host = wmiHost, vmName = target.Vm.WmiName;
             IntPtr layout = InputLanguage.CurrentInputLanguage.Handle;
+            var cancel = new System.Threading.CancellationTokenSource();
+            var reporter = new Progress<int>(percent => { typingPercent = percent; if (!IsDisposed) UpdateHeader(); });
             typing = true;
+            typingTarget = target;
+            typingPercent = 0;
+            typingCancel = cancel;
             UpdateHeader();
             target.FocusConsole();
             try
             {
-                int skipped = await Task.Run(() => HyperV.TypeText(wmiHost, vmName, text, layout));
-                if (skipped > 0)
-                    MessageBox.Show(this, skipped + " character(s) were skipped because they can't be typed with your keyboard layout.",
-                        Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                int skipped = await Task.Run(() => HyperV.TypeText(host, vmName, text, layout, reporter, cancel.Token));
+                if (skipped > 0 && !IsDisposed)
+                    DarkDialog.Show(this, skipped + " character" + (skipped == 1 ? " was" : "s were") + " skipped.",
+                        "They can't be typed with your keyboard layout.", DialogKind.Information);
+            }
+            catch (OperationCanceledException)
+            {
+                // Stopped on purpose: what was typed stays typed.
             }
             catch (Exception ex)
             {
-                MessageBox.Show(this, "Could not type the clipboard text:\n" + ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                if (!IsDisposed) DarkDialog.Show(this, "Could not type the clipboard text.", ex.Message, DialogKind.Warning);
             }
             finally
             {
                 typing = false;
-                UpdateHeader();
+                typingTarget = null;
+                typingCancel = null;
+                cancel.Dispose();
+                if (!IsDisposed) UpdateHeader();
             }
-            target.FocusConsole();
+            if (!target.IsDisposed) target.FocusConsole();
         }
 
         // ---------------- drawing ----------------
@@ -1318,9 +1427,9 @@ namespace Falconea.ViridianManager
             string sub = vm.StateText;
             Color subColor = TextDim;
             string doing;
-            if (busy.TryGetValue(vm.Id, out doing))
+            if ((doing = BusyText(vm.Id)) != null)
             {
-                sub = doing + "…";
+                sub = doing;
                 subColor = StatusConnecting;
             }
             else if (session != null && session.State != SessionState.Idle)

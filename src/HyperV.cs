@@ -5,6 +5,7 @@ using System;
 using System.Collections.Generic;
 using System.Management;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 namespace Falconea.ViridianManager
 {
@@ -193,12 +194,13 @@ namespace Falconea.ViridianManager
 
         // ---------------- power ----------------
 
-        public static void Start(string host, string vmWmiName) { RequestState(host, vmWmiName, RequestStart); }
-        public static void TurnOff(string host, string vmWmiName) { RequestState(host, vmWmiName, RequestTurnOff); }
-        public static void Save(string host, string vmWmiName) { RequestState(host, vmWmiName, RequestSave); }
-        public static void Pause(string host, string vmWmiName) { RequestState(host, vmWmiName, RequestPause); }
-        public static void Resume(string host, string vmWmiName) { RequestState(host, vmWmiName, RequestStart); }
-        public static void Reset(string host, string vmWmiName) { RequestState(host, vmWmiName, RequestReset); }
+        // Each takes an optional progress: the percentage Hyper-V reports for the operation's job.
+        public static void Start(string host, string vmWmiName, IProgress<int> progress = null) { RequestState(host, vmWmiName, RequestStart, progress); }
+        public static void TurnOff(string host, string vmWmiName, IProgress<int> progress = null) { RequestState(host, vmWmiName, RequestTurnOff, progress); }
+        public static void Save(string host, string vmWmiName, IProgress<int> progress = null) { RequestState(host, vmWmiName, RequestSave, progress); }
+        public static void Pause(string host, string vmWmiName, IProgress<int> progress = null) { RequestState(host, vmWmiName, RequestPause, progress); }
+        public static void Resume(string host, string vmWmiName, IProgress<int> progress = null) { RequestState(host, vmWmiName, RequestStart, progress); }
+        public static void Reset(string host, string vmWmiName, IProgress<int> progress = null) { RequestState(host, vmWmiName, RequestReset, progress); }
 
         /// <summary>
         /// Asks the guest to shut down (or restart) through its shutdown integration service. Returns once
@@ -223,14 +225,14 @@ namespace Falconea.ViridianManager
             }
         }
 
-        private static void RequestState(string host, string vmWmiName, ushort state)
+        private static void RequestState(string host, string vmWmiName, ushort state, IProgress<int> progress = null)
         {
             var scope = Connect(host);
             using (ManagementObject vm = GetVm(scope, vmWmiName))
             {
                 ManagementBaseObject args = vm.GetMethodParameters("RequestStateChange");
                 args["RequestedState"] = state;
-                Run(scope, vm, "RequestStateChange", args);
+                Run(scope, vm, "RequestStateChange", args, progress);
             }
         }
 
@@ -312,7 +314,7 @@ namespace Falconea.ViridianManager
         }
 
         /// <summary>Takes a checkpoint of the VM (of the type its settings say) and names it.</summary>
-        public static void CreateCheckpoint(string host, string vmWmiName, string name)
+        public static void CreateCheckpoint(string host, string vmWmiName, string name, IProgress<int> progress = null)
         {
             var scope = Connect(host);
             using (ManagementObject service = Service(scope, "Msvm_VirtualSystemSnapshotService"))
@@ -322,7 +324,7 @@ namespace Falconea.ViridianManager
                 args["AffectedSystem"] = vm.Path.Path;
                 args["SnapshotSettings"] = "";
                 args["SnapshotType"] = (ushort)2;   // a full checkpoint
-                Run(scope, service, "CreateSnapshot", args);
+                Run(scope, service, "CreateSnapshot", args, progress);
             }
 
             if (string.IsNullOrWhiteSpace(name)) return;
@@ -356,7 +358,7 @@ namespace Falconea.ViridianManager
         /// first. With <paramref name="startAfter"/> the VM is started afterwards: a checkpoint taken while
         /// running resumes where it was taken, one taken while off boots.
         /// </summary>
-        public static void ApplyCheckpoint(string host, string vmWmiName, string checkpointPath, bool startAfter)
+        public static void ApplyCheckpoint(string host, string vmWmiName, string checkpointPath, bool startAfter, IProgress<int> progress = null)
         {
             var scope = Connect(host);
             var before = new VmInfo { State = GetState(scope, vmWmiName) };
@@ -366,14 +368,14 @@ namespace Falconea.ViridianManager
             {
                 ManagementBaseObject args = service.GetMethodParameters("ApplySnapshot");
                 args["Snapshot"] = checkpointPath;
-                Run(scope, service, "ApplySnapshot", args);
+                Run(scope, service, "ApplySnapshot", args, progress);
             }
 
             if (startAfter) RequestState(host, vmWmiName, RequestStart);
         }
 
         /// <summary>Deletes a checkpoint (or it and every checkpoint taken from it). Hyper-V merges its disks in the background.</summary>
-        public static void DeleteCheckpoint(string host, string checkpointPath, bool withSubtree)
+        public static void DeleteCheckpoint(string host, string checkpointPath, bool withSubtree, IProgress<int> progress = null)
         {
             var scope = Connect(host);
             using (ManagementObject service = Service(scope, "Msvm_VirtualSystemSnapshotService"))
@@ -381,7 +383,7 @@ namespace Falconea.ViridianManager
                 string method = withSubtree ? "DestroySnapshotTree" : "DestroySnapshot";
                 ManagementBaseObject args = service.GetMethodParameters(method);
                 args[withSubtree ? "SnapshotSettingData" : "AffectedSnapshot"] = checkpointPath;
-                Run(scope, service, method, args);
+                Run(scope, service, method, args, progress);
             }
         }
 
@@ -447,8 +449,12 @@ namespace Falconea.ViridianManager
             return null;
         }
 
-        /// <summary>Invokes a Hyper-V method and, when it answers with a job, waits for the job to finish.</summary>
-        private static void Run(ManagementScope scope, ManagementObject target, string method, ManagementBaseObject args)
+        /// <summary>
+        /// Invokes a Hyper-V method and, when it answers with a job, waits for the job to finish,
+        /// passing on the percentage the job reports as it changes.
+        /// </summary>
+        private static void Run(ManagementScope scope, ManagementObject target, string method, ManagementBaseObject args,
+            IProgress<int> progress = null)
         {
             string jobPath;
             using (ManagementBaseObject result = target.InvokeMethod(method, args, null))
@@ -462,10 +468,17 @@ namespace Falconea.ViridianManager
             using (var job = new ManagementObject(scope, new ManagementPath(jobPath), null))
             {
                 DateTime deadline = DateTime.UtcNow + JobTimeout;
+                int reported = -1;
                 while (true)
                 {
                     job.Get();
                     ushort state = Convert.ToUInt16(job["JobState"]);
+                    int percent = PercentOf(job);
+                    if (progress != null && percent >= 0 && percent != reported)
+                    {
+                        reported = percent;
+                        progress.Report(percent);
+                    }
                     if (state == 7) return;                                   // Completed
                     if (state >= 8)                                           // Terminated, Killed, Exception, Service
                     {
@@ -475,6 +488,19 @@ namespace Falconea.ViridianManager
                     if (DateTime.UtcNow > deadline) throw new TimeoutException("Hyper-V did not finish the operation within " + JobTimeout.TotalMinutes + " minutes.");
                     System.Threading.Thread.Sleep(300);
                 }
+            }
+        }
+
+        private static int PercentOf(ManagementObject job)
+        {
+            try
+            {
+                object value = job["PercentComplete"];
+                return value == null ? -1 : Convert.ToInt32(value);
+            }
+            catch (ManagementException)
+            {
+                return -1;
             }
         }
 
@@ -507,12 +533,15 @@ namespace Falconea.ViridianManager
         /// Characters are translated to scancodes with the host keyboard layout, so the guest
         /// should use the same layout. Line breaks become Enter and tabs become Tab; characters
         /// the layout can't produce are skipped. Returns the number of skipped characters.
+        /// Reports the share typed so far (0-100) and stops between batches when cancelled: a batch
+        /// always ends after a whole character, so no Shift or AltGr is left held down.
         /// </summary>
         /// <remarks>
         /// Msvm_Keyboard.TypeText is not used: guests without Unicode keyboard support (e.g. Linux)
         /// receive its characters as raw scancodes.
         /// </remarks>
-        public static int TypeText(string host, string vmWmiName, string text, IntPtr keyboardLayout)
+        public static int TypeText(string host, string vmWmiName, string text, IntPtr keyboardLayout,
+            IProgress<int> progress, CancellationToken cancel)
         {
             const int FlushAt = 512;
             int skipped = 0;
@@ -539,11 +568,15 @@ namespace Falconea.ViridianManager
 
                     if (codes.Count >= FlushAt)
                     {
+                        cancel.ThrowIfCancellationRequested();
                         Invoke(keyboard, "TypeScancodes", new object[] { codes.ToArray() });
                         codes.Clear();
+                        if (progress != null) progress.Report((int)((i + 1) * 100L / text.Length));
                     }
                 }
+                cancel.ThrowIfCancellationRequested();
                 if (codes.Count > 0) Invoke(keyboard, "TypeScancodes", new object[] { codes.ToArray() });
+                if (progress != null) progress.Report(100);
             }
             return skipped;
         }

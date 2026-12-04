@@ -201,7 +201,8 @@ namespace Falconea.ViridianManager
             };
             overlayButton.Click += delegate
             {
-                if (vm.IsLive) Connect();
+                if (State == SessionState.Connecting) CancelConnecting();
+                else if (vm.IsLive) Connect();
                 else if (StartRequested != null) StartRequested(this, EventArgs.Empty);
             };
 
@@ -363,6 +364,15 @@ namespace Falconea.ViridianManager
             catch (Exception) { }
         }
 
+        /// <summary>Stops a connection that hasn't come up yet (a host that doesn't answer can take a while to say so).</summary>
+        public void CancelConnecting()
+        {
+            if (State != SessionState.Connecting) return;
+            userDisconnected = true;
+            TearDownRdp();
+            SetState(SessionState.Idle, "Not connected.");
+        }
+
         /// <summary>Closes the connection on purpose: it is not reopened until asked.</summary>
         public void Disconnect()
         {
@@ -387,8 +397,7 @@ namespace Falconea.ViridianManager
             }
             catch (Exception ex)
             {
-                MessageBox.Show(FindForm(), "Could not show " + vm.Name + " full screen:\n" + ex.Message, Brand.ProductName,
-                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                DarkDialog.Show(FindForm(), "Could not show " + vm.Name + " full screen.", ex.Message, DialogKind.Warning);
             }
         }
 
@@ -421,7 +430,7 @@ namespace Falconea.ViridianManager
             {
                 enhancedFailed = true;
                 SetState(SessionState.Connecting, "The enhanced session didn't start. Connecting to the basic console…");
-                Later(Open);
+                Later(delegate { if (State == SessionState.Connecting && !userDisconnected) Open(); });
                 return;
             }
 
@@ -534,9 +543,13 @@ namespace Falconea.ViridianManager
 
             bool showOverlay = state != SessionState.Connected;
             overlayText.Text = text;
-            // A stopped VM offers Start; one between states (stopping, saving...) offers nothing.
-            overlayButton.Visible = state != SessionState.Connecting && (vm.IsLive || vm.IsStopped);
-            overlayButton.Text = !vm.IsLive ? "Start" : state == SessionState.Idle ? "Connect" : reconnectTimer.Enabled ? "Reconnect now" : "Reconnect";
+            // Connecting can be cancelled. A stopped VM offers Start; one between states (stopping, saving...) offers nothing.
+            overlayButton.Visible = state == SessionState.Connecting || vm.IsLive || vm.IsStopped;
+            overlayButton.Text = state == SessionState.Connecting ? "Cancel"
+                : !vm.IsLive ? "Start"
+                : state == SessionState.Idle ? "Connect"
+                : reconnectTimer.Enabled ? "Reconnect now"
+                : "Reconnect";
             overlay.Visible = showOverlay;
             if (showOverlay) overlay.BringToFront();
             captionStatus.Text = "· " + ShortStatus;
