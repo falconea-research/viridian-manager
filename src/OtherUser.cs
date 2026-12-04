@@ -94,8 +94,9 @@ namespace Falconea.ViridianManager
                 cbSize = Marshal.SizeOf(typeof(CREDUI_INFO)),
                 hwndParent = owner == null ? IntPtr.Zero : owner.Handle,
                 pszCaptionText = "Open " + host + " as another user",
-                pszMessageText = "The account to manage Hyper-V on " + host + " with: DOMAIN\\user, or HOST\\user for one of the host's own " +
-                                 "accounts. The app opens again for this host and uses the account on the network only, like runas /netonly.",
+                pszMessageText = "The account to manage Hyper-V on " + host + " with: DOMAIN\\user for a domain account, or HOST\\user " +
+                                 "(or just the user name) for one of the host's own. The app opens again for this host and uses the account " +
+                                 "on the network only, like runas /netonly.",
             };
 
             IntPtr inBuffer = IntPtr.Zero;
@@ -149,7 +150,6 @@ namespace Falconea.ViridianManager
                     error = "No user name was given.";
                     return OtherUserResult.Failed;
                 }
-                string display = domain.Length > 0 ? domain + "\\" + user : user;
                 if (domain.Length == 0)
                 {
                     int slash = user.IndexOf('\\');
@@ -159,9 +159,21 @@ namespace Falconea.ViridianManager
                         user = user.Substring(slash + 1);
                     }
                 }
-                // user@domain names their domain themselves (Windows wants no domain then); a bare name is
-                // given an empty one, as "net use" does: the host decides whose account it is.
-                string domainArg = domain.Length > 0 ? domain : user.Contains("@") ? null : "";
+                if (domain.Length == 0 && !user.Contains("@"))
+                {
+                    // A bare name is one of the host's own accounts. Windows doesn't work that out from an
+                    // empty domain (the host refuses it), so the host's computer name is given: the first
+                    // part of its DNS name. An IP address doesn't tell it.
+                    if (Uri.CheckHostName(host) != UriHostNameType.Dns)
+                    {
+                        error = "Enter the account with its domain: HOST\\" + user + " for one of the host's own accounts " +
+                                "(HOST being its computer name), or DOMAIN\\" + user + " for a domain account.";
+                        return OtherUserResult.Failed;
+                    }
+                    domain = host.Split('.')[0].ToUpperInvariant();
+                }
+                string display = domain.Length > 0 ? domain + "\\" + user : user;
+                string domainArg = domain.Length > 0 ? domain : null;   // user@domain names its domain itself; Windows wants none then
 
                 string exe = Application.ExecutablePath;
                 var commandLine = new StringBuilder();
