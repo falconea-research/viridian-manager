@@ -88,6 +88,12 @@ namespace Falconea.ViridianManager
             get { return rdp != null && enhancedConnection; }
         }
 
+        /// <summary>The console is connected or connecting (it holds a connection to the host).</summary>
+        public bool IsOpen
+        {
+            get { return State == SessionState.Connected || State == SessionState.Connecting; }
+        }
+
         /// <summary>The console can go full screen: it is connected and not full screen already.</summary>
         public bool CanGoFullScreen
         {
@@ -398,6 +404,13 @@ namespace Falconea.ViridianManager
             userDisconnected = true;
             TearDownRdp();
             SetState(SessionState.Idle, "Not connected.");
+        }
+
+        /// <summary>Closes the console, connected or still connecting; it is not reopened until asked.</summary>
+        public void CloseConsole()
+        {
+            if (State == SessionState.Connecting) CancelConnecting();
+            else Disconnect();
         }
 
         /// <summary>Closes the connection on purpose: it is not reopened until asked.</summary>

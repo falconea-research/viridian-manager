@@ -66,6 +66,7 @@ namespace Falconea.ViridianManager
         private ContextMenuStrip openMenu;
         private readonly Timer refreshTimer;
         private readonly Timer focusTimer;
+        private readonly Timer selectTimer;   // arrow keys in the list: opens the VM they stop on
         private readonly Font nameFont;
         private readonly Font subFont;
         private readonly Font menuBoldFont;
@@ -367,6 +368,13 @@ namespace Falconea.ViridianManager
             refreshTimer.Tick += delegate { RefreshVms(); };
             focusTimer = new Timer { Interval = 200 };
             focusTimer.Tick += delegate { TrackConsoleFocus(); };
+            selectTimer = new Timer { Interval = 350 };
+            selectTimer.Tick += delegate
+            {
+                selectTimer.Stop();
+                var vm = vmList.SelectedItem as VmInfo;
+                if (vm != null && !splitView) ShowSingle(vm);
+            };
 
             zoomToFit = settings.ZoomToFit;
             if (!settings.SidebarVisible) SetMenuVisible(false);
@@ -435,13 +443,13 @@ namespace Falconea.ViridianManager
         private void SelectVmAt(int index)
         {
             if (index < 0 || index >= vmList.Items.Count) return;
+            var vm = (VmInfo)vmList.Items[index];
             if (!splitView)
             {
-                if (vmList.SelectedIndex != index) vmList.SelectedIndex = index;   // OnVmSelected opens it
-                else if (active != null) BeginInvoke((Action)active.FocusConsole);
+                ShowSingle(vm);
+                SyncListSelection();
                 return;
             }
-            var vm = (VmInfo)vmList.Items[index];
             VmSession session;
             if (sessions.TryGetValue(vm.Id, out session) && shown.Contains(session))
             {
@@ -575,8 +583,13 @@ namespace Falconea.ViridianManager
                 MergeVms(all);
                 int live = all.Count(v => v.IsLive);
                 sidebarStatus.ForeColor = TextDim;
-                sidebarStatus.Text = live + " running, " + (all.Count - live) + " stopped · " + DateTime.Now.ToString("HH:mm:ss");
-                tips.SetToolTip(sidebarStatus, null);
+                // How many consoles are connected, on screen or in the background (each holds a connection).
+                int connected = sessions.Values.Count(x => x.IsOpen);
+                sidebarStatus.Text = live + " running · " + (all.Count - live) + " stopped" +
+                                     (connected > 0 ? " · " + connected + " connected" : "");
+                tips.SetToolTip(sidebarStatus, "Read at " + DateTime.Now.ToString("HH:mm:ss") +
+                                               (connected > 0 ? ". " + connected + " console" + (connected == 1 ? " is" : "s are") +
+                                                " connected; Console ▾ disconnects those not on screen." : "."));
                 UpdatePlaceholder();
             }
             catch (Exception ex)
@@ -711,12 +724,19 @@ namespace Falconea.ViridianManager
 
         // ---------------- showing VMs ----------------
 
+        /// <summary>
+        /// Single view: a click opens the VM at once. Arrow keys open the VM they stop on, after a moment,
+        /// so passing over VMs doesn't connect a console to each (they would all stay connected).
+        /// Split view uses mouse clicks (see OnVmListMouseDown) instead.
+        /// </summary>
         private void OnVmSelected(object sender, EventArgs e)
         {
-            // Single view: arrow keys / clicks switch the console. Split view uses mouse clicks (toggle) instead.
+            selectTimer.Stop();
             if (suppressSelection || splitView) return;
             var vm = vmList.SelectedItem as VmInfo;
-            if (vm != null) ShowSingle(vm);
+            if (vm == null) return;
+            if ((MouseButtons & MouseButtons.Left) != 0) ShowSingle(vm);
+            else selectTimer.Start();
         }
 
         /// <summary>
@@ -1133,6 +1153,14 @@ namespace Falconea.ViridianManager
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(Item("Reconnect", live && target.State != SessionState.Connecting, delegate { target.Connect(); }));
             menu.Items.Add(Item("Disconnect", target.State == SessionState.Connected, delegate { target.Disconnect(); }));
+
+            // Consoles left connected in the background (VMs looked at before) each hold a connection.
+            List<VmSession> background = sessions.Values.Where(x => x.IsOpen && !shown.Contains(x)).ToList();
+            menu.Items.Add(new ToolStripSeparator());
+            ToolStripMenuItem others = Item("Disconnect consoles not on screen" + (background.Count > 0 ? " (" + background.Count + ")" : ""),
+                background.Count > 0, delegate { foreach (VmSession x in background) if (!x.IsDisposed) x.CloseConsole(); });
+            others.ToolTipText = "Consoles of VMs you looked at stay connected so switching back is instant;\nthis closes those that aren't on screen now.";
+            menu.Items.Add(others);
             menu.Show(btnConsole, new Point(0, btnConsole.Height));
         }
 
@@ -1268,6 +1296,13 @@ namespace Falconea.ViridianManager
                 if (Confirm("Reset " + vm.Name + "?", "The VM restarts at once, like pressing a reset button: anything unsaved in the guest is lost.", "Reset"))
                     Operate(vm, "Resetting", "reset", (h, n, p) => HyperV.Reset(h, n, p));
             }));
+
+            VmSession session;
+            if (sessions.TryGetValue(vm.Id, out session) && session.IsOpen)
+            {
+                items.Add(new ToolStripSeparator());
+                items.Add(Item("Disconnect console", true, delegate { if (!session.IsDisposed) session.CloseConsole(); }));
+            }
         }
 
         private void AddCheckpointItems(ToolStripItemCollection items, VmInfo vm, List<CheckpointInfo> list)
