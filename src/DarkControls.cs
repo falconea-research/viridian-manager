@@ -18,6 +18,11 @@ namespace Falconea.ViridianManager
     {
         public DarkButton()
         {
+            if (Brand.HighContrast)
+            {
+                FlatStyle = FlatStyle.System;   // the system's own button, in its high-contrast colours
+                return;
+            }
             FlatStyle = FlatStyle.Flat;
             ForeColor = Brand.TextMain;
             BackColor = Brand.ButtonBack;
@@ -28,7 +33,7 @@ namespace Falconea.ViridianManager
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            if (Enabled)
+            if (Enabled || Brand.HighContrast)
             {
                 base.OnPaint(e);
                 return;
@@ -52,7 +57,7 @@ namespace Falconea.ViridianManager
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            if (Enabled)
+            if (Enabled || Brand.HighContrast)
             {
                 base.OnPaint(e);
                 return;
@@ -113,6 +118,9 @@ namespace Falconea.ViridianManager
 
         public static ContextMenuStrip NewMenu()
         {
+            // With high contrast, the system's own menu in its colours.
+            if (Brand.HighContrast)
+                return new ContextMenuStrip { ShowImageMargin = false, ShowItemToolTips = true, Font = new Font("Segoe UI", 9f) };
             var menu = new ContextMenuStrip
             {
                 Renderer = new DarkMenuRenderer(),

@@ -248,7 +248,7 @@ namespace Falconea.ViridianManager
             vmList.MouseDown += OnVmListMouseDown;
             vmList.MouseUp += OnVmListMouseUp;
             vmList.KeyDown += OnVmListKeyDown;
-            vmList.HandleCreated += delegate { SetWindowTheme(vmList.Handle, "DarkMode_Explorer", null); };
+            vmList.HandleCreated += delegate { if (!Brand.HighContrast) SetWindowTheme(vmList.Handle, "DarkMode_Explorer", null); };
 
             var sidebarTitle = new Label
             {
@@ -1714,8 +1714,11 @@ namespace Falconea.ViridianManager
         private static ToolStripMenuItem Submenu(string text)
         {
             var item = new ToolStripMenuItem(text);
-            item.DropDown.Renderer = new DarkMenuRenderer();
-            item.DropDown.BackColor = Brand.MenuBack;
+            if (!Brand.HighContrast)
+            {
+                item.DropDown.Renderer = new DarkMenuRenderer();
+                item.DropDown.BackColor = Brand.MenuBack;
+            }
             ((ToolStripDropDownMenu)item.DropDown).ShowImageMargin = false;
             return item;
         }

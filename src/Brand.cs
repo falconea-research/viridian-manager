@@ -44,47 +44,54 @@ namespace Falconea.ViridianManager
             }
         }
 
+        // Each colour is falconea's own, or with high contrast on the system colour for the same role.
+        private static Color Pick(Color own, Color system)
+        {
+            return HighContrast ? system : own;
+        }
+
         // The falcon's two colours (sampled from the logo).
-        public static readonly Color Violet = Color.FromArgb(181, 101, 245);   // #B565F5
-        public static readonly Color Cyan = Color.FromArgb(159, 239, 240);     // #9FEFF0
+        public static readonly Color Violet = Pick(Color.FromArgb(181, 101, 245), SystemColors.Highlight);   // #B565F5
+        public static readonly Color Cyan = Pick(Color.FromArgb(159, 239, 240), SystemColors.HotTrack);      // #9FEFF0
 
         // Surfaces, darkest first.
-        public static readonly Color ConsoleBack = Color.FromArgb(11, 9, 18);       // #0B0912
-        public static readonly Color SplitterBack = Color.FromArgb(18, 15, 28);     // #120F1C
-        public static readonly Color SidebarBack = Color.FromArgb(22, 18, 31);      // #16121F
-        public static readonly Color HeaderBack = Color.FromArgb(28, 23, 40);       // #1C1728
-        public static readonly Color CaptionBack = Color.FromArgb(31, 26, 44);      // #1F1A2C
-        public static readonly Color SidebarSelected = Color.FromArgb(43, 34, 64);  // #2B2240
-        public static readonly Color ButtonBack = Color.FromArgb(42, 35, 56);       // #2A2338
-        public static readonly Color ButtonBorder = Color.FromArgb(67, 56, 92);     // #43385C
-        public static readonly Color TileBorder = Color.FromArgb(46, 40, 64);       // #2E2840
-        public static readonly Color ActiveCaptionBack = Color.FromArgb(52, 36, 90); // #34245A
+        public static readonly Color ConsoleBack = Pick(Color.FromArgb(11, 9, 18), SystemColors.Window);        // #0B0912
+        public static readonly Color SplitterBack = Pick(Color.FromArgb(18, 15, 28), SystemColors.ControlDark); // #120F1C
+        public static readonly Color SidebarBack = Pick(Color.FromArgb(22, 18, 31), SystemColors.Window);       // #16121F
+        public static readonly Color HeaderBack = Pick(Color.FromArgb(28, 23, 40), SystemColors.Control);       // #1C1728
+        public static readonly Color CaptionBack = Pick(Color.FromArgb(31, 26, 44), SystemColors.Control);      // #1F1A2C
+        public static readonly Color SidebarSelected = Pick(Color.FromArgb(43, 34, 64), SystemColors.Control);  // #2B2240
+        public static readonly Color ButtonBack = Pick(Color.FromArgb(42, 35, 56), SystemColors.Control);       // #2A2338
+        public static readonly Color ButtonBorder = Pick(Color.FromArgb(67, 56, 92), SystemColors.ControlText); // #43385C
+        public static readonly Color TileBorder = Pick(Color.FromArgb(46, 40, 64), SystemColors.WindowFrame);   // #2E2840
+        public static readonly Color ActiveCaptionBack = Pick(Color.FromArgb(52, 36, 90), SystemColors.Control); // #34245A
 
-        // Text.
-        public static readonly Color TextMain = Color.FromArgb(236, 233, 245);     // #ECE9F5
-        public static readonly Color TextDim = Color.FromArgb(165, 158, 186);      // #A59EBA
-        public static readonly Color TextOverlay = Color.FromArgb(203, 198, 218);  // #CBC6DA
+        // Text. With high contrast, secondary text is as strong as the rest: a dim grey is what it is there to avoid.
+        public static readonly Color TextMain = Pick(Color.FromArgb(236, 233, 245), SystemColors.WindowText);    // #ECE9F5
+        public static readonly Color TextDim = Pick(Color.FromArgb(165, 158, 186), SystemColors.WindowText);     // #A59EBA
+        public static readonly Color TextOverlay = Pick(Color.FromArgb(203, 198, 218), SystemColors.WindowText); // #CBC6DA
 
         // Unavailable controls: dimmer than TextDim but still readable (4.7:1 on DisabledBack).
         // Windows Forms derives its own disabled colour from the background, which on these
         // surfaces came out nearly as dark as the background itself.
-        public static readonly Color TextDisabled = Color.FromArgb(140, 133, 163);        // #8C85A3
-        public static readonly Color ButtonDisabledBack = Color.FromArgb(33, 27, 45);     // #211B2D
-        public static readonly Color ButtonDisabledBorder = Color.FromArgb(54, 45, 74);   // #362D4A
+        public static readonly Color TextDisabled = Pick(Color.FromArgb(140, 133, 163), SystemColors.GrayText);         // #8C85A3
+        public static readonly Color ButtonDisabledBack = Pick(Color.FromArgb(33, 27, 45), SystemColors.Control);       // #211B2D
+        public static readonly Color ButtonDisabledBorder = Pick(Color.FromArgb(54, 45, 74), SystemColors.GrayText);    // #362D4A
 
         // VMs selected in the list for an action on several at once (Ctrl+click).
-        public static readonly Color MarkedBack = Color.FromArgb(24, 52, 64);       // #183440
-        public static readonly Color MarkedText = TextMain;
+        public static readonly Color MarkedBack = Pick(Color.FromArgb(24, 52, 64), SystemColors.Highlight);   // #183440
+        public static readonly Color MarkedText = Pick(TextMain, SystemColors.HighlightText);
 
         // Menus.
-        public static readonly Color MenuBack = CaptionBack;
-        public static readonly Color MenuSelected = SidebarSelected;
+        public static readonly Color MenuBack = Pick(CaptionBack, SystemColors.Menu);
+        public static readonly Color MenuSelected = Pick(SidebarSelected, SystemColors.Highlight);
 
-        // States keep their usual meanings rather than the brand's colours.
-        public static readonly Color Running = Color.FromArgb(34, 197, 94);
-        public static readonly Color Paused = Color.FromArgb(234, 179, 8);
-        public static readonly Color Saved = Color.FromArgb(96, 165, 250);
-        public static readonly Color Disconnected = Color.FromArgb(248, 113, 113);
+        // States keep their usual meanings rather than the brand's colours. With high contrast the
+        // text beside each says the state; the colours all become the text's.
+        public static readonly Color Running = Pick(Color.FromArgb(34, 197, 94), SystemColors.WindowText);
+        public static readonly Color Paused = Pick(Color.FromArgb(234, 179, 8), SystemColors.WindowText);
+        public static readonly Color Saved = Pick(Color.FromArgb(96, 165, 250), SystemColors.WindowText);
+        public static readonly Color Disconnected = Pick(Color.FromArgb(248, 113, 113), SystemColors.WindowText);
 
         private static Icon icon;
         private static Image logo;
@@ -98,7 +105,7 @@ namespace Falconea.ViridianManager
         /// <summary>The falconea logo (falcon and wordmark, transparent), or null when it is not embedded.</summary>
         public static Image Logo
         {
-            get { return logo ?? (logo = LoadImage("falconea-logo.png")); }
+            get { return HighContrast ? null : logo ?? (logo = LoadImage("falconea-logo.png")); }
         }
 
         private static Icon LoadIcon()
@@ -138,6 +145,7 @@ namespace Falconea.ViridianManager
         /// </summary>
         public static void ApplyTitleBar(Form form)
         {
+            if (HighContrast) return;   // the system draws title bars in its own high-contrast colours
             try
             {
                 int on = 1;
