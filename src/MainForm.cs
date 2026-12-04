@@ -43,6 +43,9 @@ namespace Falconea.ViridianManager
         private readonly Label hostButton;
         private readonly TextBox filterBox;
         private string filter = "";          // the VM list shows only VMs whose name contains this
+        private readonly HashSet<Guid> marked = new HashSet<Guid>();   // VMs selected for an action on several (Ctrl+click)
+        private Guid? markAnchor;            // where a Shift+click range starts
+        private string countsText = "Loading…";   // the status line's counts, from the last refresh
         private readonly Panel content;
         private readonly Panel placeholder;          // the console area when no console is shown
         private readonly Label placeholderText;
@@ -240,6 +243,7 @@ namespace Falconea.ViridianManager
             vmList.SelectedIndexChanged += OnVmSelected;
             vmList.MouseDown += OnVmListMouseDown;
             vmList.MouseUp += OnVmListMouseUp;
+            vmList.KeyDown += OnVmListKeyDown;
             vmList.HandleCreated += delegate { SetWindowTheme(vmList.Handle, "DarkMode_Explorer", null); };
 
             var sidebarTitle = new Label
@@ -582,11 +586,11 @@ namespace Falconea.ViridianManager
                 }
                 MergeVms(all);
                 int live = all.Count(v => v.IsLive);
-                sidebarStatus.ForeColor = TextDim;
                 // How many consoles are connected, on screen or in the background (each holds a connection).
                 int connected = sessions.Values.Count(x => x.IsOpen);
-                sidebarStatus.Text = live + " running · " + (all.Count - live) + " stopped" +
-                                     (connected > 0 ? " · " + connected + " connected" : "");
+                countsText = live + " running · " + (all.Count - live) + " stopped" +
+                             (connected > 0 ? " · " + connected + " connected" : "");
+                UpdateSidebarStatus();
                 tips.SetToolTip(sidebarStatus, "Read at " + DateTime.Now.ToString("HH:mm:ss") +
                                                (connected > 0 ? ". " + connected + " console" + (connected == 1 ? " is" : "s are") +
                                                 " connected; Console ▾ disconnects those not on screen." : "."));
@@ -652,6 +656,9 @@ namespace Falconea.ViridianManager
             }
 
             List<VmInfo> vms = kept.Where(MatchesFilter).ToList();
+            // A selection is what the list shows: a VM the filter hides, or that leaves the list, drops out of it.
+            var listed = new HashSet<Guid>(vms.Select(v => v.Id));
+            if (marked.RemoveWhere(id => !listed.Contains(id)) > 0) UpdateSidebarStatus();
             var old = vmList.Items.Cast<VmInfo>().ToList();
             bool same = old.Count == vms.Count && old.Zip(vms, (a, b) => a.Id == b.Id && a.Name == b.Name && a.State == b.State).All(x => x);
             if (same && !removed)
@@ -733,6 +740,7 @@ namespace Falconea.ViridianManager
         {
             selectTimer.Stop();
             if (suppressSelection || splitView) return;
+            if ((ModifierKeys & (Keys.Control | Keys.Shift)) != 0) return;   // selecting VMs for an action, not opening one
             var vm = vmList.SelectedItem as VmInfo;
             if (vm == null) return;
             if ((MouseButtons & MouseButtons.Left) != 0) ShowSingle(vm);
@@ -745,6 +753,14 @@ namespace Falconea.ViridianManager
         /// </summary>
         private void OnVmListMouseDown(object sender, MouseEventArgs e)
         {
+            // Ctrl+click selects or unselects a VM for an action on several, Shift+click a range; neither opens it.
+            if (e.Button == MouseButtons.Left && (ModifierKeys & (Keys.Control | Keys.Shift)) != 0)
+            {
+                int at = vmList.IndexFromPoint(e.Location);
+                if (at >= 0) MarkWithClick(at, (ModifierKeys & Keys.Shift) != 0);
+                BeginInvoke((Action)SyncListSelection);
+                return;
+            }
             if (!splitView || e.Button != MouseButtons.Left) return;
             int idx = vmList.IndexFromPoint(e.Location);
             if (idx < 0) return;
@@ -1204,7 +1220,144 @@ namespace Falconea.ViridianManager
             if (e.Button != MouseButtons.Right) return;
             int idx = vmList.IndexFromPoint(e.Location);
             if (idx < 0) return;
-            ShowVmMenu((VmInfo)vmList.Items[idx], vmList, e.Location, true, true);
+            var vm = (VmInfo)vmList.Items[idx];
+            // A right-click on one of several selected VMs acts on all of them.
+            if (marked.Count > 1 && marked.Contains(vm.Id)) ShowBulkMenu(e.Location);
+            else ShowVmMenu(vm, vmList, e.Location, true, true);
+        }
+
+        // ---------------- several VMs at once ----------------
+
+        private void MarkWithClick(int index, bool range)
+        {
+            var vm = (VmInfo)vmList.Items[index];
+            int anchor = -1;
+            if (range && markAnchor.HasValue)
+                for (int i = 0; i < vmList.Items.Count; i++)
+                    if (((VmInfo)vmList.Items[i]).Id == markAnchor.Value) { anchor = i; break; }
+            if (anchor >= 0)
+            {
+                for (int i = Math.Min(anchor, index); i <= Math.Max(anchor, index); i++)
+                    marked.Add(((VmInfo)vmList.Items[i]).Id);
+            }
+            else
+            {
+                if (!marked.Remove(vm.Id)) marked.Add(vm.Id);
+                markAnchor = vm.Id;
+            }
+            vmList.Invalidate();
+            UpdateSidebarStatus();
+        }
+
+        /// <summary>In the VM list: Ctrl+A selects every VM listed, Space selects or unselects one, Esc clears the selection.</summary>
+        private void OnVmListKeyDown(object sender, KeyEventArgs e)
+        {
+            var current = vmList.SelectedItem as VmInfo;
+            if (e.KeyData == (Keys.Control | Keys.A))
+            {
+                foreach (VmInfo vm in vmList.Items) marked.Add(vm.Id);
+            }
+            else if (e.KeyData == Keys.Space && current != null)
+            {
+                if (!marked.Remove(current.Id)) marked.Add(current.Id);
+                markAnchor = current.Id;
+            }
+            else if (e.KeyData == Keys.Escape && marked.Count > 0)
+            {
+                marked.Clear();
+            }
+            else return;
+            e.Handled = true;
+            e.SuppressKeyPress = true;
+            vmList.Invalidate();
+            UpdateSidebarStatus();
+        }
+
+        private void ClearMarks()
+        {
+            marked.Clear();
+            vmList.Invalidate();
+            UpdateSidebarStatus();
+        }
+
+        /// <summary>The status line under the list: the selection when there is one, otherwise the counts. An error stays said.</summary>
+        private void UpdateSidebarStatus()
+        {
+            if (hostError != null) return;
+            if (marked.Count > 0)
+            {
+                sidebarStatus.ForeColor = Link;
+                sidebarStatus.Text = marked.Count + " selected · right-click one for actions";
+            }
+            else
+            {
+                sidebarStatus.ForeColor = TextDim;
+                sidebarStatus.Text = countsText;
+            }
+        }
+
+        /// <summary>
+        /// The right-click menu for several selected VMs. Each action applies to the selected VMs it fits
+        /// (Start to those that are off, saved or paused, and so on) and says how many that is.
+        /// </summary>
+        private void ShowBulkMenu(Point at)
+        {
+            List<VmInfo> vms = latest.Where(v => marked.Contains(v.Id) && !busy.ContainsKey(v.Id)).ToList();
+            List<VmInfo> startable = vms.Where(v => v.IsStopped || v.IsPaused).ToList();
+            List<VmInfo> running = vms.Where(v => v.IsRunning).ToList();
+            List<VmInfo> saveable = vms.Where(v => v.IsRunning || v.IsPaused).ToList();
+            List<VmInfo> live = vms.Where(v => v.IsLive).ToList();
+            List<VmInfo> settled = vms.Where(v => v.IsLive || v.IsStopped).ToList();
+
+            ContextMenuStrip menu = NewMenu();
+            var title = new ToolStripLabel(marked.Count + " virtual machines selected") { Margin = new Padding(6, 4, 6, 2) };
+            title.Font = menuBoldFont;
+            menu.Items.Add(title);
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(BulkItem("Start", startable, false, delegate
+            {
+                OperateMany(startable, "Starting", "start", (h, n, p) => HyperV.Start(h, n, p));
+            }));
+            menu.Items.Add(BulkItem("Shut down", running, true, delegate
+            {
+                if (ConfirmMany("Shut down", running, "Each guest is asked to shut down; programs with unsaved work are closed."))
+                    OperateMany(running, "Shutting down", "shut down", (h, n, p) => HyperV.ShutDown(h, n, false));
+            }));
+            menu.Items.Add(BulkItem("Save", saveable, false, delegate
+            {
+                OperateMany(saveable, "Saving", "save", (h, n, p) => HyperV.Save(h, n, p));
+            }));
+            menu.Items.Add(BulkItem("Turn off", live, true, delegate
+            {
+                if (ConfirmMany("Turn off", live, "This is pulling the power cord: anything unsaved in the guests is lost."))
+                    OperateMany(live, "Turning off", "turn off", (h, n, p) => HyperV.TurnOff(h, n, p));
+            }));
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(BulkItem("Take checkpoint", settled, true, delegate
+            {
+                string name = TextPrompt.Ask(this, "Take checkpoints", "Name of the new checkpoint of each of the " + settled.Count + " VMs:",
+                    "Checkpoint (" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + ")", 100);
+                if (name != null)
+                    OperateMany(settled, "Taking checkpoint", "take a checkpoint of", (h, n, p) => HyperV.CreateCheckpoint(h, n, name, p));
+            }));
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(Item("Clear selection", true, delegate { ClearMarks(); }));
+            menu.Show(vmList, at);
+        }
+
+        /// <summary>"Shut down (3)…": an action on the selected VMs it fits, unavailable when it fits none.</summary>
+        private static ToolStripMenuItem BulkItem(string action, List<VmInfo> fits, bool asks, EventHandler onClick)
+        {
+            return Item(action + " (" + fits.Count + ")" + (asks ? "…" : ""), fits.Count > 0, onClick);
+        }
+
+        /// <summary>Asks before an action on several VMs, naming them (the first few).</summary>
+        private bool ConfirmMany(string action, List<VmInfo> vms, string details)
+        {
+            const int Named = 8;
+            string names = string.Join(", ", vms.Take(Named).Select(v => v.Name)) +
+                           (vms.Count > Named ? " and " + (vms.Count - Named) + " more" : "");
+            return Confirm(action + " " + vms.Count + " virtual machines?", names + "\n\n" + details, action);
         }
 
         /// <summary>
@@ -1404,24 +1557,50 @@ namespace Falconea.ViridianManager
         private async void Operate(VmInfo vm, string doing, string failVerb, Action<string, string, IProgress<int>> work)
         {
             if (busy.ContainsKey(vm.Id)) return;
-            SetBusy(vm.Id, doing);
-            string host = wmiHost, name = vm.WmiName;
+            string error = await RunOperation(vm, doing, work);
+            if (error != null && !IsDisposed)
+                DarkDialog.Show(this, "Could not " + failVerb + " " + vm.Name + ".", error, DialogKind.Warning);
+        }
+
+        /// <summary>
+        /// The same operation on several VMs at once (those not busy already). They run side by side, each
+        /// showing its own progress; the failures are said together at the end.
+        /// </summary>
+        private async void OperateMany(List<VmInfo> vms, string doing, string failVerb, Action<string, string, IProgress<int>> work)
+        {
+            List<VmInfo> todo = vms.Where(v => !busy.ContainsKey(v.Id)).ToList();
+            if (todo.Count == 0) return;
+            string[] errors = await Task.WhenAll(todo.Select(v => RunOperation(v, doing, work)));
+            if (IsDisposed) return;
+            var failures = new List<string>();
+            for (int i = 0; i < todo.Count; i++)
+                if (errors[i] != null) failures.Add(todo[i].Name + ": " + errors[i]);
+            if (failures.Count > 0)
+                DarkDialog.Show(this, "Could not " + failVerb + " " + failures.Count + " of " + todo.Count + " virtual machines.",
+                    string.Join("\n", failures), DialogKind.Warning);
+        }
+
+        /// <summary>Runs one operation on a VM off the UI thread, marking it busy meanwhile. The error's text, or null.</summary>
+        private async Task<string> RunOperation(VmInfo vm, string doing, Action<string, string, IProgress<int>> work)
+        {
             Guid id = vm.Id;
+            SetBusy(id, doing);
+            string host = wmiHost, name = vm.WmiName;
             var reporter = new Progress<int>(percent => SetProgress(id, percent));   // reports arrive on this thread
             try
             {
                 await Task.Run(() => work(host, name, reporter));
+                return null;
             }
             catch (Exception ex)
             {
-                if (!IsDisposed)
-                    DarkDialog.Show(this, "Could not " + failVerb + " " + vm.Name + ".", ex.Message, DialogKind.Warning);
+                return ex.Message;
             }
             finally
             {
                 if (!IsDisposed)
                 {
-                    SetBusy(vm.Id, null);
+                    SetBusy(id, null);
                     RefreshVms();
                 }
             }
@@ -1580,11 +1759,15 @@ namespace Falconea.ViridianManager
             bool onScreen = session != null && shown.Contains(session);
             bool isActive = session != null && session == active;
 
-            using (var bg = new SolidBrush(onScreen ? SidebarSelected : SidebarBack))
+            bool isMarked = marked.Contains(vm.Id);
+            using (var bg = new SolidBrush(isMarked ? Brand.MarkedBack : onScreen ? SidebarSelected : SidebarBack))
                 g.FillRectangle(bg, r);
             if (isActive)
                 using (var bar = new SolidBrush(Accent))
                     g.FillRectangle(bar, r.X, r.Y, 3, r.Height);
+            if (isMarked)
+                using (var bar = new SolidBrush(Link))
+                    g.FillRectangle(bar, r.Right - 3, r.Y, 3, r.Height);
 
             // The light shows the VM's own state, whether or not a console is open.
             int d = 9;
@@ -1630,7 +1813,7 @@ namespace Falconea.ViridianManager
             int textW = Math.Max(10, rightEdge - textX);
             var nameRect = new Rectangle(textX, r.Y + 5, textW, r.Height / 2);
             var subRect = new Rectangle(textX, r.Y + r.Height / 2 + 1, textW, r.Height / 2 - 4);
-            TextRenderer.DrawText(g, vm.Name, nameFont, nameRect, TextMain, flags | TextFormatFlags.Bottom);
+            TextRenderer.DrawText(g, vm.Name, nameFont, nameRect, isMarked ? Brand.MarkedText : TextMain, flags | TextFormatFlags.Bottom);
 
             string sub = vm.StateText;
             Color subColor = TextDim;
@@ -1646,6 +1829,7 @@ namespace Falconea.ViridianManager
                 if (session.State == SessionState.Connecting) subColor = StatusConnecting;
                 else if (session.State == SessionState.Disconnected) subColor = StatusDisconnected;
             }
+            if (isMarked && Brand.HighContrast) subColor = Brand.MarkedText;
             TextRenderer.DrawText(g, sub, subFont, subRect, subColor, flags | TextFormatFlags.Top);
         }
 

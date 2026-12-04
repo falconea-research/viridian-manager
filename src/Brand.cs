@@ -16,6 +16,12 @@ namespace Falconea.ViridianManager
     /// </summary>
     internal static class Brand
     {
+        /// <summary>
+        /// Windows' high contrast is on: the app's own colours give way to the system's, which the user
+        /// chose to read by. Read at start; a change takes effect when the app is started again.
+        /// </summary>
+        public static readonly bool HighContrast = SystemInformation.HighContrast;
+
         public const string ProductName = "falconea Viridian Manager";
 
         /// <summary>The release, from the VERSION file at the root of the repository (build.ps1 reads it).</summary>
@@ -65,6 +71,10 @@ namespace Falconea.ViridianManager
         public static readonly Color TextDisabled = Color.FromArgb(140, 133, 163);        // #8C85A3
         public static readonly Color ButtonDisabledBack = Color.FromArgb(33, 27, 45);     // #211B2D
         public static readonly Color ButtonDisabledBorder = Color.FromArgb(54, 45, 74);   // #362D4A
+
+        // VMs selected in the list for an action on several at once (Ctrl+click).
+        public static readonly Color MarkedBack = Color.FromArgb(24, 52, 64);       // #183440
+        public static readonly Color MarkedText = TextMain;
 
         // Menus.
         public static readonly Color MenuBack = CaptionBack;
