@@ -29,6 +29,15 @@ namespace Falconea.ViridianManager
         /// <summary>Off or saved: the state a VM is started from.</summary>
         public bool IsStopped { get { return IsOff || IsSaved; } }
 
+        /// <summary>
+        /// The VM list draws its rows itself, but the list box still keeps this text for each one:
+        /// typing a name's first letters jumps to it, and screen readers read it.
+        /// </summary>
+        public override string ToString()
+        {
+            return (Name ?? "") + ", " + StateText;
+        }
+
         public string StateText
         {
             get

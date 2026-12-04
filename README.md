@@ -7,17 +7,19 @@ A small Windows app (`fvirmgr.exe`) that lists running Hyper-V VMs in a sidebar.
 
 > This is an independent project. It is not affiliated with, endorsed by or sponsored by Microsoft. See [Trademarks](#trademarks).
 
-- One tab per running (or paused) VM. The list refreshes every 4 seconds: started VMs appear and stopped VMs disappear. Tick **Show stopped VMs** (bottom of the menu) to list VMs that are off or saved too. A VM you turn off while its console is on screen stays there until you move to another VM.
-- The dot on each tab shows the VM's state: green = running, amber = paused (or between states), blue = saved, an empty ring = off. The line under the name shows the console connection (connecting in amber, disconnected in red), or what is being done to the VM ("Applying checkpoint…").
-- **Power ▾** (header, for the active VM) and a **right-click** on any VM in the menu: **Start**, **Shut down…** and **Restart…** (asked of the guest through its shutdown integration service), **Save**, **Pause** / **Resume**, **Turn off…** (pulling the cord; on a saved VM it deletes the saved state) and **Reset…**. Actions that lose work ask first. A stopped VM's console area offers **Start** as well.
+- The VM list on the left has a row for each running (or paused) VM. The list refreshes every 4 seconds: started VMs appear and stopped VMs disappear. Tick **Show stopped VMs** (bottom of the list) to list VMs that are off or saved too. A VM you turn off while its console is on screen stays there until you move to another VM. Typing the first letters of a VM's name in the list jumps to it.
+- The dot on each row shows the VM's state: green = running, amber = paused (or between states), blue = saved, an empty ring = off. The line under the name shows the console connection (connecting in amber, disconnected in red), or what is being done to the VM ("Applying checkpoint…").
+- **Power ▾** (header, for the active VM) and a **right-click** on any VM in the list: **Start**, **Shut down…** and **Restart…** (asked of the guest through its shutdown integration service), **Save**, **Pause** / **Resume**, **Turn off…** (pulling the cord; on a saved VM it deletes the saved state) and **Reset…**. Actions that lose work ask first. A stopped VM's console area offers **Start** as well. The right-click menu opens at once; its **Checkpoints** submenu fills in as soon as the checkpoints have been read.
 - **Checkpoints ▾** (header) and the right-click menu's **Checkpoints**: **Take checkpoint…** (you name it), **Revert to** the current checkpoint, and every checkpoint in its tree with **Apply…**, **Rename…**, **Delete…** and, where other checkpoints were taken from it, **Delete with its subtree…**. The current checkpoint is in bold, a checkpoint that starts a branch has a ↳, and each one's submenu says when it was taken and from which checkpoint. A long straight chain of checkpoints stays level instead of stepping in at every checkpoint.
 - Applying a checkpoint to a running or paused VM turns it off first (Hyper-V refuses otherwise) and starts it again afterwards: a checkpoint taken while running resumes where it was taken. A saved or off VM is left as the checkpoint leaves it.
-- Drag the divider between the menu and the consoles to resize the menu. Untick **Show VM menu** (top left, above the menu) to hide the menu so the consoles use the full window width, and tick it to bring the menu back.
-- **Split view** (header toggle): click VMs in the menu to add them to a tiled grid, and click again (or ✕ on the tile) to remove them. Any number of VMs can be tiled; the grid picks the layout that makes the consoles as large as possible. Clicking inside a tile makes it the *active* one (violet border), and the header buttons act on it.
-- Each VM keeps its own console connection, so switching tabs or leaving split view is instant and sessions stay connected in the background.
-- Header buttons: **Enhanced session** (RDP-based session with clipboard and a resolution that follows the window size), **Ctrl+Alt+Del**, **Type clipboard**, **Reconnect**, **Disconnect**.
+- Drag the divider between the VM list and the consoles to resize the list. **View ▾ → Show VM list** hides the list so the consoles use the full window width, and brings it back.
+- **Split view** (**View ▾**): click VMs in the list to add them to a tiled grid; clicking one that is already there makes it the *active* tile (violet border). Untick a VM's box in the list (or click ✕ on its tile) to remove it. Any number of VMs can be tiled; the grid picks the layout that makes the consoles as large as possible. Clicking inside a tile makes it active too, and the header buttons act on the active tile.
+- Each VM keeps its own console connection, so switching VMs or leaving split view is instant and sessions stay connected in the background.
+- The header: **Power ▾**, **Checkpoints ▾**, **Console ▾** (**Enhanced session**, an RDP-based session with clipboard and a resolution that follows the window size; **Reconnect**; **Disconnect**), **Ctrl+Alt+Del**, **Type clipboard** and **View ▾** (**Show VM list**, **Split view**, **Zoom to fit**).
 - **Type clipboard** works like vmconnect's *Clipboard → Type clipboard text*: the clipboard text is typed into the VM as keystrokes. It works at login screens and in Linux consoles. Characters are translated with your keyboard layout, so the VM should use the same layout. Line breaks become Enter, and characters your layout can't produce are skipped (you're told how many). If Caps Lock is on inside the VM, letters come out with inverted case. In an enhanced session, use Ctrl+V instead, because the clipboard is shared there.
-- The basic console is scaled down to fit the window or tile, keeping its aspect ratio. Tick **Fill screen** to also enlarge it to fill the available space (still keeping the aspect ratio). Enhanced sessions aren't affected, because they already match the window size.
+- The basic console is scaled down to fit the window or tile, keeping its aspect ratio. **View ▾ → Zoom to fit** also enlarges it to fill the available space (still keeping the aspect ratio). Enhanced sessions aren't affected, because they already match the window size.
+- When the VMs can't be read (no rights, the host can't be reached, Hyper-V isn't installed), the console area says why and what to do, with **Try again**. When no VM is running it offers **Show stopped VMs**.
+- The app remembers the window's size and position (the first time it opens at 1440×920, or smaller to fit the screen), the VM list's width and whether it is shown, **Zoom to fit**, **Show stopped VMs** and which VMs use an enhanced session. They are kept in `%APPDATA%\falconea\Viridian Manager\settings.ini`; delete the file to go back to the defaults.
 
 ## Requirements
 
@@ -39,7 +41,7 @@ No Visual Studio or .NET SDK needed. It uses the C# compiler that ships with .NE
 
 Output: `bin\fvirmgr.exe` (a single file you can copy anywhere).
 
-The version is in the `VERSION` file at the root of the repository. `build.ps1` reads it and the git commit it is built from, and generates `bin\BuildInfo.g.cs` with both. The version shows beside **VIRTUAL MACHINES** in the menu and in the logo's tooltip, and clicking either opens an About box with the version, the commit ("with local changes" when the working tree differed from it) and the build time. Explorer's *Properties → Details* shows the same, the product version as `1.0.0+<commit>`, and an unexpected error's message box names the version in its title. Built outside a git checkout, the commit is "unknown".
+The version is in the `VERSION` file at the root of the repository. `build.ps1` reads it and the git commit it is built from, and generates `bin\BuildInfo.g.cs` with both. The version shows beside **VIRTUAL MACHINES** at the top of the VM list and in the logo's tooltip, and clicking either opens an About box with the version, the commit ("with local changes" when the working tree differed from it) and the build time. Explorer's *Properties → Details* shows the same, the product version as `<version>+<commit>`, and an unexpected error's message box names the version in its title. Built outside a git checkout, the commit is "unknown".
 
 ## Run
 
@@ -58,18 +60,19 @@ Run it as an administrator or as a member of **Hyper-V Administrators**. The man
 - Unavailable buttons, check boxes and menu items are drawn by the app (`src/DarkControls.cs`), because Windows Forms derives the disabled text colour from the background and on these dark surfaces it came out nearly invisible.
 - The console uses the Windows Remote Desktop ActiveX control (`mstscax.dll`) installed with Windows; the app neither ships nor modifies any Microsoft binaries. It connects to the host on port 2179 with the VM's GUID, the same way `vmconnect.exe` does. It authenticates as the current Windows user through CredSSP without delegating credentials to the host.
 - Ctrl+Alt+Del is sent through the VM's synthetic keyboard (`Msvm_Keyboard.TypeCtrlAltDel`). You can also press Ctrl+Alt+End while the console has focus.
-- The RDP control's smart sizing can only shrink the picture, so Fill screen enlarges it with the control's undocumented `ZoomLevel` setting (any percentage, up to 300% verified). ZoomLevel is rejected while smart sizing is on, so the app switches between the two.
+- The RDP control's smart sizing can only shrink the picture, so Zoom to fit enlarges it with the control's undocumented `ZoomLevel` setting (any percentage, up to 300% verified). ZoomLevel is rejected while smart sizing is on, so the app switches between the two.
 - Type clipboard converts each character to scancodes with the host keyboard layout (`VkKeyScanEx` / `MapVirtualKeyEx`) and sends them with `Msvm_Keyboard.TypeScancodes`. `Msvm_Keyboard.TypeText` is not used because Linux guests receive its characters as raw scancodes.
 
 ## Source
 
 | File | Purpose |
 | --- | --- |
-| `src/MainForm.cs` | Window layout, VM tabs, refresh loop, split-view grid, header actions |
+| `src/MainForm.cs` | Window layout, VM list, refresh loop, split-view grid, header menus, what the console area says when no console is shown |
 | `src/VmSession.cs` | One console connection per VM: connect/disconnect, status overlay, scaling, split-view tile caption |
 | `src/RdpHost.cs` | ActiveX host for the RDP control and its COM event sink |
 | `src/HyperV.cs` | WMI: list VMs, power actions, checkpoints, send Ctrl+Alt+Del, type clipboard text |
-| `src/DarkControls.cs` | Buttons, check boxes and menus drawn readable when unavailable; the checkpoint name prompt |
+| `src/DarkControls.cs` | Buttons, check boxes and menus drawn readable on the dark surfaces (including unavailable items and check marks); the checkpoint name prompt |
+| `src/Settings.cs` | What the app remembers between runs (`settings.ini`) |
 | `src/Brand.cs` | The product name, the falconea palette, the embedded icon and logo, the title bar colour |
 
 ## Branding

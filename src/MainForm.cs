@@ -6,6 +6,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Linq;
+using System.Management;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -33,24 +34,25 @@ namespace Falconea.ViridianManager
         private readonly Dictionary<Guid, VmSession> sessions = new Dictionary<Guid, VmSession>();
         private readonly List<VmSession> shown = new List<VmSession>();   // sessions on screen, in tile order
 
+        private readonly AppSettings settings = AppSettings.Load();
+        private readonly ToolTip tips = new ToolTip();
         private readonly ListBox vmList;
         private readonly Label sidebarStatus;
         private readonly Panel content;
-        private readonly Label placeholder;
+        private readonly Panel placeholder;          // the console area when no console is shown
+        private readonly Label placeholderText;
+        private readonly Button placeholderButton;
+        private Action placeholderAction;
         private readonly Label headerTitle;
         private readonly Label headerStatus;
-        private readonly CheckBox chkSplit;
-        private readonly CheckBox chkEnhanced;
         private readonly Button btnCtrlAltDel;
         private readonly Button btnTypeClipboard;
-        private readonly CheckBox chkMenu;
-        private readonly CheckBox chkFill;
         private readonly Panel sidebar;
         private readonly Splitter splitter;
-        private readonly Button btnReconnect;
-        private readonly Button btnDisconnect;
         private readonly Button btnPower;
         private readonly Button btnCheckpoints;
+        private readonly Button btnConsole;
+        private readonly Button btnView;
         private readonly CheckBox chkStopped;
         private readonly Dictionary<Guid, string> busy = new Dictionary<Guid, string>();   // VM -> what is being done to it
         private List<VmInfo> latest = new List<VmInfo>();                                 // every VM, from the last refresh
@@ -81,11 +83,14 @@ namespace Falconea.ViridianManager
 
         private VmSession active;
         private bool splitView;
+        private bool zoomToFit;
+        private bool sidebarShown = true;
         private bool typing;
         private bool refreshing;
         private bool refreshAgain;
         private bool suppressSelection;
-        private bool suppressCheckEvents;
+        private bool loaded;          // the first refresh has finished
+        private string hostError;     // why the last refresh failed, or null
 
         public MainForm(string host)
         {
@@ -97,10 +102,9 @@ namespace Falconea.ViridianManager
             if (Brand.AppIcon != null) Icon = Brand.AppIcon;
             Font = new Font("Segoe UI", 9f);
             AutoScaleMode = AutoScaleMode.Dpi;
-            StartPosition = FormStartPosition.CenterScreen;
-            Size = new Size(1440, 920);
             MinimumSize = new Size(800, 500);
             BackColor = SidebarBack;
+            PlaceWindow();
 
             nameFont = new Font("Segoe UI Semibold", 10f);
             subFont = new Font("Segoe UI", 8.25f);
@@ -109,43 +113,54 @@ namespace Falconea.ViridianManager
             // ---- right side: header + console area ----
             content = new Panel { Dock = DockStyle.Fill, BackColor = Brand.ConsoleBack };
             content.Resize += delegate { LayoutSessions(); };
-            placeholder = new Label
+
+            // The console area when no console is shown: what to do next, or why nothing can be shown.
+            placeholderText = new Label
             {
                 Dock = DockStyle.Fill,
-                TextAlign = ContentAlignment.MiddleCenter,
+                TextAlign = ContentAlignment.BottomCenter,
                 ForeColor = TextDim,
                 Font = new Font("Segoe UI", 12f),
+                Padding = new Padding(40, 0, 40, 14),
             };
+            placeholderButton = new DarkButton
+            {
+                AutoSize = true,
+                Anchor = AnchorStyles.Top,
+                Font = new Font("Segoe UI", 9.75f),
+                Padding = new Padding(10, 3, 10, 3),
+                Visible = false,
+            };
+            placeholderButton.Click += delegate { if (placeholderAction != null) placeholderAction(); };
+            var placeholderLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2 };
+            placeholderLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            placeholderLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 50f));
+            placeholderLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 50f));
+            placeholderLayout.Controls.Add(placeholderText, 0, 0);
+            placeholderLayout.Controls.Add(placeholderButton, 0, 1);
+            placeholder = new Panel { Dock = DockStyle.Fill, BackColor = Brand.ConsoleBack };
+            placeholder.Controls.Add(placeholderLayout);
             content.Controls.Add(placeholder);
 
-            chkMenu = new DarkCheckBox { Text = "Show VM menu", Checked = true, AutoSize = true, Margin = new Padding(14, 10, 14, 0) };
-            chkMenu.CheckedChanged += delegate { SetMenuVisible(chkMenu.Checked); };
-
-            headerTitle = new Label { AutoSize = true, ForeColor = TextMain, Font = new Font("Segoe UI Semibold", 11f), Margin = new Padding(6, 9, 6, 0) };
+            headerTitle = new Label { AutoSize = true, ForeColor = TextMain, Font = new Font("Segoe UI Semibold", 11f), Margin = new Padding(10, 9, 6, 0) };
             headerStatus = new Label { AutoSize = true, ForeColor = TextDim, Margin = new Padding(6, 12, 6, 0) };
 
-            chkFill = new DarkCheckBox { Text = "Fill screen", AutoSize = true, Margin = new Padding(6, 10, 14, 0) };
-            chkFill.CheckedChanged += OnFillChanged;
-            chkSplit = new DarkCheckBox { Text = "Split view", AutoSize = true, Margin = new Padding(6, 10, 14, 0) };
-            chkSplit.CheckedChanged += OnSplitChanged;
-            chkEnhanced = new DarkCheckBox { Text = "Enhanced session", AutoSize = true, Margin = new Padding(6, 10, 10, 0) };
-            chkEnhanced.CheckedChanged += OnEnhancedChanged;
+            // The VM's own actions first, then View, which changes the whole window. Settings that used
+            // to be check boxes here are in the Console and View menus, so the header fits a narrow window.
             btnPower = MakeHeaderButton("Power ▾", delegate { if (active != null) ShowVmMenu(active.Vm, btnPower, new Point(0, btnPower.Height), true, false); });
             btnCheckpoints = MakeHeaderButton("Checkpoints ▾", delegate { if (active != null) ShowVmMenu(active.Vm, btnCheckpoints, new Point(0, btnCheckpoints.Height), false, true); });
+            btnConsole = MakeHeaderButton("Console ▾", delegate { ShowConsoleMenu(); });
             btnCtrlAltDel = MakeHeaderButton("Ctrl+Alt+Del", OnCtrlAltDel);
             btnTypeClipboard = MakeHeaderButton("Type clipboard", OnTypeClipboard);
-            btnReconnect = MakeHeaderButton("Reconnect", delegate { if (active != null) active.Connect(); });
-            btnDisconnect = MakeHeaderButton("Disconnect", delegate { if (active != null) active.Disconnect(); });
+            btnView = MakeHeaderButton("View ▾", delegate { ShowViewMenu(); });
+            btnView.Margin = new Padding(16, 7, 0, 0);
 
-            var tips = new ToolTip();
-            tips.SetToolTip(chkMenu, "Untick to hide the VM menu and give the consoles the full window width.");
-            tips.SetToolTip(chkFill, "Stretch standard consoles to fill the available space, keeping the aspect ratio.\nEnhanced sessions already match the window size.");
-            tips.SetToolTip(chkSplit, "Show several VMs side by side. Click VMs on the left to add or remove them.");
-            tips.SetToolTip(chkEnhanced, "Use an enhanced (RDP) session: clipboard, audio and resizable resolution. Requires guest support; reconnects the console.");
+            tips.SetToolTip(btnPower, "Start, shut down, restart, save, pause, turn off or reset the VM.\nRight-click a VM in the list for the same actions.");
+            tips.SetToolTip(btnCheckpoints, "Take a checkpoint, revert to the current one, or apply, rename or delete any of the VM's checkpoints.");
+            tips.SetToolTip(btnConsole, "The VM's console connection: enhanced session, reconnect, disconnect.");
             tips.SetToolTip(btnCtrlAltDel, "Send Ctrl+Alt+Del to the VM (or press Ctrl+Alt+End while the console has focus).");
             tips.SetToolTip(btnTypeClipboard, "Type the clipboard text into the VM as keystrokes, using your keyboard layout\n(the VM should use the same layout). In an enhanced session, paste with Ctrl+V instead.");
-            tips.SetToolTip(btnPower, "Start, shut down, restart, save, pause, turn off or reset the VM.\nRight-click a VM in the menu for the same actions.");
-            tips.SetToolTip(btnCheckpoints, "Take a checkpoint, revert to the current one, or apply, rename or delete any of the VM's checkpoints.");
+            tips.SetToolTip(btnView, "Show or hide the VM list, split view, zoom to fit.");
 
             var headerLeft = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, BackColor = HeaderBack };
             if (Brand.Logo != null)
@@ -164,7 +179,6 @@ namespace Falconea.ViridianManager
                 logo.Click += delegate { ShowAbout(); };
                 headerLeft.Controls.Add(logo);
             }
-            headerLeft.Controls.Add(chkMenu);
             headerLeft.Controls.Add(headerTitle);
             headerLeft.Controls.Add(headerStatus);
 
@@ -177,15 +191,12 @@ namespace Falconea.ViridianManager
                 BackColor = HeaderBack,
                 Padding = new Padding(0, 0, 6, 0),
             };
-            headerRight.Controls.Add(chkFill);
-            headerRight.Controls.Add(chkSplit);
-            headerRight.Controls.Add(chkEnhanced);
             headerRight.Controls.Add(btnPower);
             headerRight.Controls.Add(btnCheckpoints);
+            headerRight.Controls.Add(btnConsole);
             headerRight.Controls.Add(btnCtrlAltDel);
             headerRight.Controls.Add(btnTypeClipboard);
-            headerRight.Controls.Add(btnReconnect);
-            headerRight.Controls.Add(btnDisconnect);
+            headerRight.Controls.Add(btnView);
 
             var header = new Panel { Dock = DockStyle.Top, Height = 40, BackColor = HeaderBack };
             header.Controls.Add(headerLeft);
@@ -194,7 +205,7 @@ namespace Falconea.ViridianManager
             var right = new Panel { Dock = DockStyle.Fill };
             right.Controls.Add(content);
 
-            // ---- left side: VM tabs ----
+            // ---- left side: the VM list ----
             vmList = new BufferedListBox
             {
                 Dock = DockStyle.Fill,
@@ -241,6 +252,7 @@ namespace Falconea.ViridianManager
                 ForeColor = TextDim,
                 Font = subFont,
                 TextAlign = ContentAlignment.MiddleLeft,
+                AutoEllipsis = true,
                 Padding = new Padding(14, 0, 0, 0),
                 Text = "Loading…",
             };
@@ -264,17 +276,18 @@ namespace Falconea.ViridianManager
                 BackColor = SidebarBack,
                 Font = subFont,
                 Padding = new Padding(14, 0, 0, 0),
+                Checked = settings.ShowStopped,
             };
-            chkStopped.CheckedChanged += delegate { MergeVms(latest); };
+            chkStopped.CheckedChanged += delegate { MergeVms(latest); UpdatePlaceholder(); };
             tips.SetToolTip(chkStopped, "List VMs that are off or saved too, so they can be started from here.");
 
-            sidebar = new Panel { Dock = DockStyle.Left, Width = 260, BackColor = SidebarBack };
+            sidebar = new Panel { Dock = DockStyle.Left, Width = Math.Max(150, Math.Min(settings.SidebarWidth, 800)), BackColor = SidebarBack };
             sidebar.Controls.Add(vmList);
             sidebar.Controls.Add(sidebarTitle);
             sidebar.Controls.Add(chkStopped);
             sidebar.Controls.Add(sidebarStatus);
 
-            // Drag to resize the VM menu.
+            // Drag to resize the VM list.
             splitter = new Splitter
             {
                 Dock = DockStyle.Left,
@@ -285,7 +298,7 @@ namespace Falconea.ViridianManager
             };
             splitter.SplitterMoved += delegate { vmList.Invalidate(); };
 
-            // Header spans the full width so the "Show VM menu" box stays above the menu, even when it's hidden.
+            // The header spans the full width, above the VM list too.
             Controls.Add(right);
             Controls.Add(splitter);
             Controls.Add(sidebar);
@@ -296,6 +309,8 @@ namespace Falconea.ViridianManager
             focusTimer = new Timer { Interval = 200 };
             focusTimer.Tick += delegate { TrackConsoleFocus(); };
 
+            zoomToFit = settings.ZoomToFit;
+            if (!settings.SidebarVisible) SetMenuVisible(false);
             LayoutSessions();
             UpdateHeader();
         }
@@ -317,6 +332,51 @@ namespace Falconea.ViridianManager
         {
             base.OnHandleCreated(e);
             Brand.ApplyTitleBar(this);
+        }
+
+        /// <summary>
+        /// Puts the window where it was last time. The first time, or when that place is on no screen
+        /// now, it opens at 1440×920 (smaller where the screen is) in the middle of the screen under the mouse.
+        /// </summary>
+        private void PlaceWindow()
+        {
+            StartPosition = FormStartPosition.Manual;
+            Rectangle saved = settings.WindowBounds;
+            if (!saved.IsEmpty && IsOnScreen(saved))
+            {
+                Bounds = saved;
+            }
+            else
+            {
+                Rectangle work = Screen.FromPoint(MousePosition).WorkingArea;
+                int w = Math.Min(1440, work.Width), h = Math.Min(920, work.Height);
+                Bounds = new Rectangle(work.X + (work.Width - w) / 2, work.Y + (work.Height - h) / 2, w, h);
+            }
+            if (settings.Maximized) WindowState = FormWindowState.Maximized;
+        }
+
+        /// <summary>Enough of the window's title bar is on one of the screens to grab it.</summary>
+        private static bool IsOnScreen(Rectangle bounds)
+        {
+            var titleBar = new Rectangle(bounds.X, bounds.Y, bounds.Width, 30);
+            foreach (Screen screen in Screen.AllScreens)
+            {
+                Rectangle visible = Rectangle.Intersect(screen.WorkingArea, titleBar);
+                if (visible.Width >= 120 && visible.Height >= 20) return true;
+            }
+            return false;
+        }
+
+        /// <summary>Remembers the window and the view for the next run (see <see cref="AppSettings"/>).</summary>
+        private void SaveSettings()
+        {
+            settings.Maximized = WindowState == FormWindowState.Maximized;
+            settings.WindowBounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+            settings.SidebarWidth = sidebar.Width;
+            settings.SidebarVisible = sidebarShown;
+            settings.ZoomToFit = zoomToFit;
+            settings.ShowStopped = chkStopped.Checked;
+            settings.Save();   // EnhancedVms is kept up to date as it changes
         }
 
         protected override void OnShown(EventArgs e)
@@ -376,13 +436,27 @@ namespace Falconea.ViridianManager
             {
                 List<VmInfo> all = await Task.Run(() => HyperV.GetVms(wmiHost));
                 if (IsDisposed) return;
+                loaded = true;
+                hostError = null;
                 MergeVms(all);
                 int live = all.Count(v => v.IsLive);
+                sidebarStatus.ForeColor = TextDim;
                 sidebarStatus.Text = live + " running, " + (all.Count - live) + " stopped · " + DateTime.Now.ToString("HH:mm:ss");
+                tips.SetToolTip(sidebarStatus, null);
+                UpdatePlaceholder();
             }
             catch (Exception ex)
             {
-                if (!IsDisposed) sidebarStatus.Text = "Error: " + ex.Message;
+                if (!IsDisposed)
+                {
+                    // Said in full in the console area (when no console is shown) and in the tooltip here.
+                    loaded = true;
+                    hostError = DescribeHostError(ex);
+                    sidebarStatus.ForeColor = StatusDisconnected;
+                    sidebarStatus.Text = "Can't read the VMs · " + DateTime.Now.ToString("HH:mm:ss");
+                    tips.SetToolTip(sidebarStatus, hostError);
+                    UpdatePlaceholder();
+                }
             }
             finally
             {
@@ -478,13 +552,42 @@ namespace Falconea.ViridianManager
             if (vm != null) ShowSingle(vm);
         }
 
+        /// <summary>
+        /// Split view: a click on a VM adds it to the grid, or makes it the active tile when it is there
+        /// already. Only its tick box (or ✕ on the tile) takes it out, so choosing a tile never loses it.
+        /// </summary>
         private void OnVmListMouseDown(object sender, MouseEventArgs e)
         {
             if (!splitView || e.Button != MouseButtons.Left) return;
             int idx = vmList.IndexFromPoint(e.Location);
             if (idx < 0) return;
-            ToggleInSplit((VmInfo)vmList.Items[idx]);
+            var vm = (VmInfo)vmList.Items[idx];
+            Rectangle box = SplitBoxHitArea(vmList.GetItemRectangle(idx));
+            VmSession session;
+            bool inGrid = sessions.TryGetValue(vm.Id, out session) && shown.Contains(session);
+
+            if (box.Contains(e.Location)) ToggleInSplit(vm);
+            else if (!inGrid) ToggleInSplit(vm);
+            else
+            {
+                SetActive(session);
+                BeginInvoke((Action)session.FocusConsole);
+            }
             BeginInvoke((Action)SyncListSelection);
+        }
+
+        /// <summary>The tick box a list row shows in split view (drawn by <see cref="DrawVmItem"/>).</summary>
+        private static Rectangle SplitBox(Rectangle row)
+        {
+            const int box = 14;
+            return new Rectangle(row.Right - box - 14, row.Y + (row.Height - box) / 2, box, box);
+        }
+
+        /// <summary>Where a click counts as a click on the tick box: the box with some room around it.</summary>
+        private static Rectangle SplitBoxHitArea(Rectangle row)
+        {
+            Rectangle box = SplitBox(row);
+            return new Rectangle(box.X - 10, row.Y, row.Right - box.X + 10, row.Height);
         }
 
         private VmSession GetOrCreateSession(VmInfo vm)
@@ -492,7 +595,13 @@ namespace Falconea.ViridianManager
             VmSession session;
             if (!sessions.TryGetValue(vm.Id, out session))
             {
-                session = new VmSession(vm, rdpServer) { Visible = false, FillArea = chkFill.Checked, Busy = busy.ContainsKey(vm.Id) };
+                session = new VmSession(vm, rdpServer)
+                {
+                    Visible = false,
+                    FillArea = zoomToFit,
+                    Busy = busy.ContainsKey(vm.Id),
+                    Enhanced = settings.EnhancedVms.Contains(vm.Id),
+                };
                 session.StateChanged += OnSessionStateChanged;
                 session.CloseRequested += delegate { RemoveFromSplit(session); };
                 session.StartRequested += delegate { StartVm(session.Vm); };
@@ -574,10 +683,79 @@ namespace Falconea.ViridianManager
                 s.Visible = shown.Contains(s);
             }
 
-            placeholder.Text = splitView
-                ? "Split view: click virtual machines on the left to add them here.\nClick again (or ✕ on a tile) to remove one."
-                : "Select a virtual machine on the left to open its console.";
             placeholder.Visible = n == 0;
+            UpdatePlaceholder();
+        }
+
+        /// <summary>
+        /// What the console area says when no console is on screen: why the VMs can't be read, that there
+        /// are none (or none running), or how to open one. A button offers the next step where there is one.
+        /// </summary>
+        private void UpdatePlaceholder()
+        {
+            string text, button = null;
+            Action action = null;
+            if (hostError != null)
+            {
+                text = "Can't read the virtual machines on " + HostName + ".\n\n" + hostError;
+                button = "Try again";
+                action = RefreshVms;
+            }
+            else if (!loaded)
+            {
+                text = "Reading the virtual machines on " + HostName + "…";
+            }
+            else if (latest.Count == 0)
+            {
+                text = "There are no virtual machines on " + HostName + ".";
+            }
+            else if (vmList.Items.Count == 0)
+            {
+                int stopped = latest.Count(v => !v.IsLive);
+                text = "No virtual machine is running on " + HostName + ".";
+                button = "Show stopped VMs (" + stopped + ")";
+                action = delegate { chkStopped.Checked = true; };
+            }
+            else if (!sidebarShown)
+            {
+                text = "The VM list is hidden.";
+                button = "Show VM list";
+                action = delegate { SetMenuVisible(true); };
+            }
+            else if (splitView)
+            {
+                text = "Split view: click virtual machines in the list to add them here.\nUntick one in the list (or click ✕ on its tile) to remove it.";
+            }
+            else
+            {
+                text = "Select a virtual machine in the list to open its console.";
+            }
+
+            placeholderText.Text = text;
+            placeholderText.ForeColor = hostError != null ? Brand.TextOverlay : TextDim;
+            placeholderButton.Text = button ?? "";
+            placeholderButton.Visible = button != null;
+            placeholderAction = action;
+        }
+
+        /// <summary>A failure to read the VMs, said with what to do about it where the cause is known.</summary>
+        private string DescribeHostError(Exception ex)
+        {
+            var wmi = ex as ManagementException;
+            var com = ex as COMException;
+            if (ex is UnauthorizedAccessException || (wmi != null && wmi.ErrorCode == ManagementStatus.AccessDenied))
+                return "Access denied. Run the app as an administrator, or add your account to the Hyper-V Administrators group on " + HostName + ".";
+            if (wmi != null && wmi.ErrorCode == ManagementStatus.InvalidNamespace)
+                return "Hyper-V's management service isn't available on " + HostName + ". Is the Hyper-V role installed?";
+            if (com != null && unchecked((uint)com.ErrorCode) == 0x800706BA)
+                return HostName + " can't be reached (the RPC server is unavailable). Check the name, the network and that the firewall allows remote WMI.";
+            return ex.Message;
+        }
+
+        /// <summary>The host as the app's messages name it.</summary>
+        private string HostName
+        {
+            get { return wmiHost == "." ? "this computer" : wmiHost; }
         }
 
         /// <summary>Picks the column count that gives the largest 4:3 consoles; a short last row is stretched.</summary>
@@ -611,10 +789,9 @@ namespace Falconea.ViridianManager
             }
         }
 
-        private void OnSplitChanged(object sender, EventArgs e)
+        private void SetSplitView(bool on)
         {
-            if (suppressCheckEvents) return;
-            splitView = chkSplit.Checked;
+            splitView = on;
             if (!splitView)
             {
                 // Back to a single console: keep the active one, the others stay connected in the background.
@@ -628,19 +805,23 @@ namespace Falconea.ViridianManager
             if (active != null) BeginInvoke((Action)active.FocusConsole);
         }
 
-        /// <summary>Hides the VM menu so the consoles get the full window width; the menu keeps its dragged width.</summary>
+        /// <summary>Hides the VM list so the consoles get the full window width; the list keeps its dragged width.</summary>
         private void SetMenuVisible(bool show)
         {
+            sidebarShown = show;
             SuspendLayout();
             sidebar.Visible = show;
             splitter.Visible = show;
             ResumeLayout();
-            if (active != null) BeginInvoke((Action)active.FocusConsole);
+            UpdatePlaceholder();
+            if (active != null && IsHandleCreated) BeginInvoke((Action)active.FocusConsole);
         }
 
-        private void OnFillChanged(object sender, EventArgs e)
+        /// <summary>Basic consoles are always shrunk to fit; with zoom to fit they are enlarged to fit as well.</summary>
+        private void SetZoomToFit(bool on)
         {
-            foreach (VmSession s in sessions.Values) s.FillArea = chkFill.Checked;
+            zoomToFit = on;
+            foreach (VmSession s in sessions.Values) s.FillArea = on;
             if (active != null) BeginInvoke((Action)active.FocusConsole);
         }
 
@@ -663,18 +844,76 @@ namespace Falconea.ViridianManager
             if (splitView) status += (status.Length > 0 ? "   |   " : "") + shown.Count + " in split view";
             headerStatus.Text = status;
 
-            suppressCheckEvents = true;
-            chkEnhanced.Checked = has && active.Enhanced;
-            suppressCheckEvents = false;
-
             bool live = has && active.Vm.IsLive;
-            chkEnhanced.Enabled = has;
             btnPower.Enabled = has && doing == null;
             btnCheckpoints.Enabled = has && doing == null;
+            btnConsole.Enabled = has;
             btnCtrlAltDel.Enabled = live && !active.Enhanced;
             btnTypeClipboard.Enabled = live && !active.Enhanced && !typing;
-            btnReconnect.Enabled = live && active.State != SessionState.Connecting;
-            btnDisconnect.Enabled = has && active.State == SessionState.Connected;
+        }
+
+        // ---------------- header menus ----------------
+
+        /// <summary>
+        /// A new menu for a header button or a right-click. A menu is kept until the next one opens:
+        /// an item's handler may still be running (a confirmation is modal) after its menu has closed.
+        /// </summary>
+        private ContextMenuStrip NewMenu()
+        {
+            if (openMenu != null) openMenu.Dispose();
+            openMenu = DarkMenuRenderer.NewMenu();
+            return openMenu;
+        }
+
+        /// <summary>The active VM's console connection: enhanced session, reconnect, disconnect.</summary>
+        private void ShowConsoleMenu()
+        {
+            if (active == null) return;
+            VmSession target = active;
+            bool live = target.Vm.IsLive;
+            ContextMenuStrip menu = NewMenu();
+            menu.ShowCheckMargin = true;
+
+            ToolStripMenuItem enhanced = Item("Enhanced session", true, delegate { ToggleEnhanced(target); });
+            enhanced.Checked = target.Enhanced;
+            enhanced.ToolTipText = "An RDP-based session with a shared clipboard, audio and a resolution that follows the window.\nNeeds guest support. Changing it reconnects the console; the choice is remembered for this VM.";
+            menu.Items.Add(enhanced);
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(Item("Reconnect", live && target.State != SessionState.Connecting, delegate { target.Connect(); }));
+            menu.Items.Add(Item("Disconnect", target.State == SessionState.Connected, delegate { target.Disconnect(); }));
+            menu.Show(btnConsole, new Point(0, btnConsole.Height));
+        }
+
+        /// <summary>The window's view: the VM list, split view, zoom to fit.</summary>
+        private void ShowViewMenu()
+        {
+            ContextMenuStrip menu = NewMenu();
+            menu.ShowCheckMargin = true;
+
+            ToolStripMenuItem list = Item("Show VM list", true, delegate { SetMenuVisible(!sidebarShown); });
+            list.Checked = sidebarShown;
+            list.ToolTipText = "Untick to hide the VM list and give the consoles the full window width.";
+            ToolStripMenuItem split = Item("Split view", true, delegate { SetSplitView(!splitView); });
+            split.Checked = splitView;
+            split.ToolTipText = "Show several VMs side by side. Click VMs in the list to add them; untick them to remove them.";
+            ToolStripMenuItem zoom = Item("Zoom to fit", true, delegate { SetZoomToFit(!zoomToFit); });
+            zoom.Checked = zoomToFit;
+            zoom.ToolTipText = "Basic consoles are always shrunk to fit their area; this enlarges them to fit too, keeping the aspect ratio.\nEnhanced sessions already match the window size.";
+
+            menu.Items.Add(list);
+            menu.Items.Add(split);
+            menu.Items.Add(zoom);
+            menu.Show(btnView, new Point(0, btnView.Height));
+        }
+
+        private void ToggleEnhanced(VmSession session)
+        {
+            if (session.IsDisposed) return;
+            session.Enhanced = !session.Enhanced;
+            if (session.Enhanced) settings.EnhancedVms.Add(session.Vm.Id);
+            else settings.EnhancedVms.Remove(session.Vm.Id);
+            session.Connect();
+            UpdateHeader();
         }
 
         // ---------------- power and checkpoint actions ----------------
@@ -688,56 +927,56 @@ namespace Falconea.ViridianManager
         }
 
         /// <summary>
-        /// Shows the power actions, the checkpoint actions or both for a VM. The checkpoints are read
-        /// first, so the menu opens complete. Both together (the VM menu's right-click) put the
+        /// Shows the power actions, the checkpoint actions or both for a VM. The menu opens at once; the
+        /// checkpoints are read while it is open and replace its "Loading checkpoints…" line, so a slow
+        /// host never holds up the power actions. Both together (the VM list's right-click) put the
         /// checkpoints in a submenu.
         /// </summary>
         private async void ShowVmMenu(VmInfo vm, Control anchor, Point at, bool power, bool checkpoints)
         {
-            List<CheckpointInfo> list = null;
-            if (checkpoints)
-            {
-                string host = wmiHost, name = vm.WmiName;
-                Cursor = Cursors.WaitCursor;
-                try
-                {
-                    list = await Task.Run(() => HyperV.GetCheckpoints(host, name));
-                }
-                catch (Exception ex)
-                {
-                    if (!IsDisposed) MessageBox.Show(this, "Could not read the checkpoints of " + vm.Name + ":\n" + ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    return;
-                }
-                finally
-                {
-                    Cursor = Cursors.Default;
-                }
-                if (IsDisposed) return;
-            }
-
-            // A menu is kept until the next one opens: an item's handler may still be running
-            // (a confirmation is modal) after its menu has closed.
-            if (openMenu != null) openMenu.Dispose();
-            openMenu = DarkMenuRenderer.NewMenu();
+            ContextMenuStrip menu = NewMenu();
+            ToolStripItemCollection checkpointItems = null;
 
             if (power && checkpoints)
             {
                 var title = new ToolStripLabel(vm.Name) { Margin = new Padding(6, 4, 6, 2) };
                 title.Font = menuBoldFont;
-                openMenu.Items.Add(title);
-                openMenu.Items.Add(new ToolStripSeparator());
+                menu.Items.Add(title);
+                menu.Items.Add(new ToolStripSeparator());
             }
-            if (power) AddPowerItems(openMenu.Items, vm);
+            if (power) AddPowerItems(menu.Items, vm);
             if (power && checkpoints)
             {
-                openMenu.Items.Add(new ToolStripSeparator());
+                menu.Items.Add(new ToolStripSeparator());
                 ToolStripMenuItem sub = Submenu("Checkpoints");
-                AddCheckpointItems(sub.DropDownItems, vm, list);
-                openMenu.Items.Add(sub);
+                menu.Items.Add(sub);
+                checkpointItems = sub.DropDownItems;
             }
-            else if (checkpoints) AddCheckpointItems(openMenu.Items, vm, list);
+            else if (checkpoints) checkpointItems = menu.Items;
 
-            openMenu.Show(anchor, at);
+            if (checkpointItems != null) checkpointItems.Add(Item("Loading checkpoints…", false, null));
+            menu.Show(anchor, at);
+            if (checkpointItems == null) return;
+
+            string host = wmiHost, name = vm.WmiName;
+            List<CheckpointInfo> list = null;
+            string error = null;
+            try
+            {
+                list = await Task.Run(() => HyperV.GetCheckpoints(host, name));
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+            }
+            // Another menu may have replaced this one while the checkpoints were read.
+            if (IsDisposed || menu != openMenu || menu.IsDisposed) return;
+
+            checkpointItems.Clear();
+            if (error != null)
+                checkpointItems.Add(Item("Couldn't read the checkpoints: " + error.Replace("\r", " ").Replace("\n", " ").Trim(), false, null));
+            else
+                AddCheckpointItems(checkpointItems, vm, list);
         }
 
         private void AddPowerItems(ToolStripItemCollection items, VmInfo vm)
@@ -907,8 +1146,7 @@ namespace Falconea.ViridianManager
 
         private void ShowAbout()
         {
-            string host = wmiHost == "." ? "this computer" : wmiHost;
-            MessageBox.Show(this, Brand.ProductName + "\n\n" + Brand.BuildDetails + "\n\nHyper-V host: " + host,
+            MessageBox.Show(this, Brand.ProductName + "\n\n" + Brand.BuildDetails + "\n\nHyper-V host: " + HostName,
                 "About " + Brand.ProductName, MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
 
@@ -932,13 +1170,6 @@ namespace Falconea.ViridianManager
             item.DropDown.BackColor = Brand.MenuBack;
             ((ToolStripDropDownMenu)item.DropDown).ShowImageMargin = false;
             return item;
-        }
-
-        private void OnEnhancedChanged(object sender, EventArgs e)
-        {
-            if (suppressCheckEvents || active == null) return;
-            active.Enhanced = chkEnhanced.Checked;
-            active.Connect();
         }
 
         private async void OnCtrlAltDel(object sender, EventArgs e)
@@ -1041,8 +1272,7 @@ namespace Falconea.ViridianManager
             if (splitView)
             {
                 // Checkbox showing whether the VM is in the split view.
-                int box = 14;
-                var boxRect = new Rectangle(r.Right - box - 14, r.Y + (r.Height - box) / 2, box, box);
+                Rectangle boxRect = SplitBox(r);
                 if (onScreen)
                 {
                     using (var fill = new SolidBrush(Accent)) g.FillRectangle(fill, boxRect);
@@ -1089,6 +1319,7 @@ namespace Falconea.ViridianManager
         // Cleanup runs once the window is really closing (FormClosing can still be cancelled).
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
+            SaveSettings();
             Application.RemoveMessageFilter(this);
             refreshTimer.Stop();
             focusTimer.Stop();

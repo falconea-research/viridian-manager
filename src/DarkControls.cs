@@ -3,6 +3,7 @@
 
 using System;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Windows.Forms;
 using System.Windows.Forms.VisualStyles;
 
@@ -118,6 +119,7 @@ namespace Falconea.ViridianManager
                 BackColor = Brand.MenuBack,
                 ForeColor = Brand.TextMain,
                 ShowImageMargin = false,
+                ShowItemToolTips = true,
                 Font = new Font("Segoe UI", 9f),
             };
             return menu;
@@ -131,6 +133,19 @@ namespace Falconea.ViridianManager
             else if (e.Item is ToolStripLabel && !e.Item.Font.Bold) e.TextColor = Brand.TextDim;
             else e.TextColor = Brand.TextMain;
             base.OnRenderItemText(e);
+        }
+
+        protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
+        {
+            // The stock check mark is black and sits on a light square: draw a light tick on the menu instead.
+            Rectangle r = e.ImageRectangle;
+            int cx = r.X + r.Width / 2, cy = r.Y + r.Height / 2;
+            Graphics g = e.Graphics;
+            SmoothingMode old = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var pen = new Pen(e.Item.Enabled ? Brand.Cyan : Brand.TextDisabled, 2f))
+                g.DrawLines(pen, new[] { new Point(cx - 5, cy), new Point(cx - 2, cy + 3), new Point(cx + 5, cy - 4) });
+            g.SmoothingMode = old;
         }
 
         protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
