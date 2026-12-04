@@ -1,2 +1,7 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Binary assets: never touch line endings or diff them as text
+*.ico binary
+*.png binary
+*.exe binary

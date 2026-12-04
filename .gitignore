@@ -1,0 +1,14 @@
+# Build output (build.ps1 writes fvirmgr.exe and the generated BuildInfo.g.cs here)
+bin/
+obj/
+
+# Editors and IDEs
+.vs/
+.vscode/
+*.user
+*.suo
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
