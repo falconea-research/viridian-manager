@@ -46,6 +46,10 @@ namespace Falconea.ViridianManager
         private readonly HashSet<Guid> marked = new HashSet<Guid>();   // VMs selected for an action on several (Ctrl+click)
         private Guid? markAnchor;            // where a Shift+click range starts
         private string countsText = "Loading…";   // the status line's counts, from the last refresh
+        private readonly Dictionary<Guid, CheckpointsForm> checkpointWindows = new Dictionary<Guid, CheckpointsForm>();
+
+        /// <summary>Something started being done to a VM, got further, or ended (the checkpoints window follows it).</summary>
+        internal event Action<Guid> VmBusyChanged;
         private readonly Panel content;
         private readonly Panel placeholder;          // the console area when no console is shown
         private readonly Label placeholderText;
@@ -1388,7 +1392,11 @@ namespace Falconea.ViridianManager
             }
             else if (checkpoints) checkpointItems = menu.Items;
 
-            if (checkpointItems != null) checkpointItems.Add(Item("Loading checkpoints…", false, null));
+            if (checkpointItems != null)
+            {
+                checkpointItems.Add(ManageCheckpointsItem(vm));
+                checkpointItems.Add(Item("Loading checkpoints…", false, null));
+            }
             menu.Show(anchor, at);
             if (checkpointItems == null) return;
 
@@ -1408,7 +1416,10 @@ namespace Falconea.ViridianManager
 
             checkpointItems.Clear();
             if (error != null)
+            {
+                checkpointItems.Add(ManageCheckpointsItem(vm));
                 checkpointItems.Add(Item("Couldn't read the checkpoints: " + error.Replace("\r", " ").Replace("\n", " ").Trim(), false, null));
+            }
             else
                 AddCheckpointItems(checkpointItems, vm, list);
         }
@@ -1458,12 +1469,21 @@ namespace Falconea.ViridianManager
             }
         }
 
+        private ToolStripMenuItem ManageCheckpointsItem(VmInfo vm)
+        {
+            ToolStripMenuItem item = Item("Manage checkpoints…", true, delegate { OpenCheckpoints(vm); });
+            item.ToolTipText = "The VM's checkpoints as a tree, with what each one is and what can be done with it.";
+            return item;
+        }
+
         private void AddCheckpointItems(ToolStripItemCollection items, VmInfo vm, List<CheckpointInfo> list)
         {
             bool idle = !busy.ContainsKey(vm.Id);
             bool settled = vm.IsLive || vm.IsStopped;
             CheckpointInfo current = list.FirstOrDefault(c => c.IsCurrent);
 
+            items.Add(ManageCheckpointsItem(vm));
+            items.Add(new ToolStripSeparator());
             items.Add(Item("Take checkpoint…", idle && settled, delegate { TakeCheckpoint(vm); }));
             items.Add(Item(current == null ? "Revert to current checkpoint…" : "Revert to “" + current.Name + "”…", idle && settled && current != null, delegate
             {
@@ -1502,15 +1522,17 @@ namespace Falconea.ViridianManager
             else Operate(vm, "Starting", "start", (h, n, p) => HyperV.Start(h, n, p));
         }
 
-        private void TakeCheckpoint(VmInfo vm)
+        // The checkpoint actions, from the menus or the checkpoints window (owner: the window asking).
+
+        internal void TakeCheckpoint(VmInfo vm, IWin32Window owner = null)
         {
-            string name = TextPrompt.Ask(this, "Take checkpoint", "Name of the new checkpoint of " + vm.Name + ":",
+            string name = TextPrompt.Ask(owner ?? this, "Take checkpoint", "Name of the new checkpoint of " + vm.Name + ":",
                 vm.Name + " - (" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + ")", 100);
             if (name == null) return;
             Operate(vm, "Taking checkpoint", "take a checkpoint of", (h, n, p) => HyperV.CreateCheckpoint(h, n, name, p));
         }
 
-        private void ApplyCheckpoint(VmInfo vm, CheckpointInfo cp, bool revert)
+        internal void ApplyCheckpoint(VmInfo vm, CheckpointInfo cp, bool revert, IWin32Window owner = null)
         {
             // A VM running now is turned off to apply the checkpoint and started again after it.
             bool restart = vm.IsLive;
@@ -1520,18 +1542,18 @@ namespace Falconea.ViridianManager
             string details = (cp.Created == DateTime.MinValue ? "" : "It was taken " + cp.Created.ToString("g") + ". ") +
                              "Everything that happened in the VM since then is lost, unless you take a checkpoint of it first." +
                              (restart ? "\n\nThe VM is turned off to apply it and started again afterwards." : "");
-            if (!Confirm(heading, details, revert ? "Revert" : "Apply")) return;
+            if (!Confirm(heading, details, revert ? "Revert" : "Apply", owner)) return;
             Operate(vm, "Applying checkpoint", "apply the checkpoint to", (h, n, p) => HyperV.ApplyCheckpoint(h, n, cp.Path, restart, p));
         }
 
-        private void RenameCheckpoint(VmInfo vm, CheckpointInfo cp)
+        internal void RenameCheckpoint(VmInfo vm, CheckpointInfo cp, IWin32Window owner = null)
         {
-            string name = TextPrompt.Ask(this, "Rename checkpoint", "New name of the checkpoint of " + vm.Name + ":", cp.Name, 100);
+            string name = TextPrompt.Ask(owner ?? this, "Rename checkpoint", "New name of the checkpoint of " + vm.Name + ":", cp.Name, 100);
             if (name == null || name == cp.Name) return;
             Operate(vm, "Renaming checkpoint", "rename the checkpoint of", (h, n, p) => HyperV.RenameCheckpoint(h, cp.Path, name));
         }
 
-        private void DeleteCheckpoint(VmInfo vm, CheckpointInfo cp, List<CheckpointInfo> list, bool withSubtree)
+        internal void DeleteCheckpoint(VmInfo vm, CheckpointInfo cp, List<CheckpointInfo> list, bool withSubtree, IWin32Window owner = null)
         {
             string scope = "checkpoint “" + cp.Name + "”";
             if (withSubtree)
@@ -1544,7 +1566,7 @@ namespace Falconea.ViridianManager
                 scope += " and the " + n + " checkpoint" + (n == 1 ? "" : "s") + " taken from it";
             }
             if (!Confirm("Delete " + scope + " of " + vm.Name + "?",
-                    "The VM itself is not changed; Hyper-V merges the checkpoint's disk in the background. This cannot be undone.", "Delete"))
+                    "The VM itself is not changed; Hyper-V merges the checkpoint's disk in the background. This cannot be undone.", "Delete", owner))
                 return;
             Operate(vm, "Deleting checkpoint", "delete the checkpoint of", (h, n, p) => HyperV.DeleteCheckpoint(h, cp.Path, withSubtree, p));
         }
@@ -1615,6 +1637,7 @@ namespace Falconea.ViridianManager
             if (sessions.TryGetValue(id, out s)) s.Busy = doing != null;
             vmList.Invalidate();
             UpdateHeader();
+            if (VmBusyChanged != null) VmBusyChanged(id);
         }
 
         private void SetProgress(Guid id, int percent)
@@ -1623,10 +1646,44 @@ namespace Falconea.ViridianManager
             progress[id] = percent;
             vmList.Invalidate();
             if (active != null && active.Vm.Id == id) UpdateHeader();
+            if (VmBusyChanged != null) VmBusyChanged(id);
+        }
+
+        internal bool IsBusy(Guid id)
+        {
+            return busy.ContainsKey(id);
+        }
+
+        /// <summary>The VM as the last refresh saw it, or null when it is gone.</summary>
+        internal VmInfo FindVm(Guid id)
+        {
+            return latest.FirstOrDefault(v => v.Id == id);
+        }
+
+        /// <summary>The host as WMI is asked for it ("." for this computer).</summary>
+        internal string WmiHost
+        {
+            get { return wmiHost; }
+        }
+
+        /// <summary>Opens the VM's checkpoints window, or brings forward the one open already.</summary>
+        internal void OpenCheckpoints(VmInfo vm)
+        {
+            CheckpointsForm window;
+            if (checkpointWindows.TryGetValue(vm.Id, out window) && !window.IsDisposed)
+            {
+                if (window.WindowState == FormWindowState.Minimized) window.WindowState = FormWindowState.Normal;
+                window.Activate();
+                return;
+            }
+            window = new CheckpointsForm(this, vm);
+            checkpointWindows[vm.Id] = window;
+            window.FormClosed += delegate { checkpointWindows.Remove(vm.Id); };
+            window.Show(this);
         }
 
         /// <summary>What is being done to a VM, as its list row and the header say it ("Applying checkpoint… 45%"), or null.</summary>
-        private string BusyText(Guid id)
+        internal string BusyText(Guid id)
         {
             string doing;
             if (!busy.TryGetValue(id, out doing)) return null;
@@ -1640,10 +1697,10 @@ namespace Falconea.ViridianManager
             DarkDialog.Show(this, Brand.ProductName, Brand.BuildDetails + "\n\nHyper-V host: " + HostName, DialogKind.Information);
         }
 
-        /// <summary>Asks before an action that loses something; Cancel is the default.</summary>
-        private bool Confirm(string heading, string details, string action)
+        /// <summary>Asks before an action that loses something; Cancel is the default. Over <paramref name="owner"/> when given.</summary>
+        private bool Confirm(string heading, string details, string action, IWin32Window owner = null)
         {
-            return DarkDialog.Confirm(this, heading, details, action, true);
+            return DarkDialog.Confirm(owner ?? this, heading, details, action, true);
         }
 
         private static ToolStripMenuItem Item(string text, bool enabled, EventHandler onClick)
