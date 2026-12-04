@@ -6,6 +6,8 @@
 
 **All your Hyper-V virtual machines in one window.** A lightweight console manager for Hyper-V: a list of VMs on the left, their consoles on the right, side by side if you like, with power and checkpoint actions a right-click away. One small `.exe`, nothing to install.
 
+![falconea Viridian Manager in split view: the VM list on the left, filtered to the domain controllers, and their four consoles in a grid](docs/screenshot.png)
+
 *Viridian was Hyper-V's codename.*
 
 > This is an independent project, not affiliated with, endorsed by or sponsored by Microsoft. See [Trademarks](#trademarks).
