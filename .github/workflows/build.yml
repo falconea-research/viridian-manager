@@ -36,6 +36,31 @@ jobs:
           path: bin/fvirmgr.exe
           if-no-files-found: error
 
+      # The Chocolatey package, with the exe built above (Chocolatey is on GitHub's Windows images).
+      - name: Make the Chocolatey package
+        shell: powershell
+        run: .\choco\pack.ps1
+
+      - name: Install and uninstall the Chocolatey package
+        shell: powershell
+        run: |
+          $shortcut = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'falconea Viridian Manager.lnk'
+          choco install viridian-manager --source "$PWD\bin" --prerelease --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "choco install failed ($LASTEXITCODE)." }
+          $shim = Join-Path $env:ChocolateyInstall 'bin\fvirmgr.exe'
+          if (-not (Test-Path -LiteralPath $shim)) { throw "The shim $shim was not made." }
+          if (-not (Test-Path -LiteralPath $shortcut)) { throw "The Start menu shortcut was not made." }
+          choco uninstall viridian-manager --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "choco uninstall failed ($LASTEXITCODE)." }
+          if (Test-Path -LiteralPath $shim) { throw "The shim $shim was left behind." }
+          if (Test-Path -LiteralPath $shortcut) { throw "The Start menu shortcut was left behind." }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chocolatey
+          path: bin/viridian-manager.*.nupkg
+          if-no-files-found: error
+
   # A tag v<VERSION> publishes a release with the exe built above and its SHA-256 checksum.
   release:
     needs: build
@@ -55,3 +80,28 @@ jobs:
           sha256sum fvirmgr.exe > fvirmgr.exe.sha256
           gh release create "$GITHUB_REF_NAME" fvirmgr.exe fvirmgr.exe.sha256 \
             --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
+
+  # After the release, the same exe goes to the Chocolatey Community Repository, where a new
+  # package version waits for automatic checks and, until the package is trusted, a moderator.
+  chocolatey:
+    needs: [build, release]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: chocolatey
+
+      - name: Push to the Chocolatey Community Repository
+        shell: powershell
+        env:
+          CHOCOLATEY_API_KEY: ${{ secrets.CHOCOLATEY_API_KEY }}
+        run: |
+          if (-not $env:CHOCOLATEY_API_KEY) {
+            Write-Host '::warning::The CHOCOLATEY_API_KEY secret is not set, so the package was not pushed.'
+            exit 0
+          }
+          $nupkg = @(Get-ChildItem -Filter 'viridian-manager.*.nupkg')
+          if ($nupkg.Count -ne 1) { throw "Expected one package, found $($nupkg.Count)." }
+          choco push $nupkg[0].FullName --source https://push.chocolatey.org/ --api-key $env:CHOCOLATEY_API_KEY --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "choco push failed ($LASTEXITCODE)." }

@@ -34,7 +34,15 @@
 - An account that is an administrator or a member of **Hyper-V Administrators** on the Hyper-V host.
 - For a remote host: WMI (DCOM) and TCP port 2179 (the port vmconnect uses) must be reachable.
 
-### Download
+### Install with Chocolatey
+
+```powershell
+choco install viridian-manager     # in an elevated shell
+```
+
+This puts `fvirmgr` on the PATH and *falconea Viridian Manager* in the Start menu. `choco upgrade viridian-manager` updates it, and `choco uninstall viridian-manager` removes it (your settings stay).
+
+### Or download
 
 Download `fvirmgr.exe` from the [latest release](https://github.com/falconea-research/viridian-manager/releases/latest). It is a single file you can copy anywhere; nothing is installed.
 

@@ -23,6 +23,12 @@ No Visual Studio or .NET SDK is needed. `build.ps1` runs the C# compiler that sh
   1. Raise `VERSION` in a pull request and merge it.
   2. Tag the merge: `git tag -a vX.Y.Z -m "…"` and `git push origin vX.Y.Z`.
   3. The workflow checks that the tag matches `VERSION`, builds the exe and publishes a GitHub release with `fvirmgr.exe` and `fvirmgr.exe.sha256`.
+  4. It then pushes the Chocolatey package for the same exe (see below).
+- **Chocolatey:** the package `viridian-manager` is made from `choco/`:
+  - `choco\pack.ps1` (after `build.ps1`) puts `bin\fvirmgr.exe`, `LICENSE`, `NOTICE`, the install and uninstall scripts and a `VERIFICATION.txt` with the exe's checksum together in `bin\choco`, and packs `bin\viridian-manager.<VERSION>.nupkg`. The exe is inside the package; nothing is downloaded at install time.
+  - Installing it makes Chocolatey's GUI shim `fvirmgr` and a Start menu shortcut for all users; uninstalling removes both.
+  - CI packs it for every build and installs and uninstalls it on the runner. For a tag, the `chocolatey` job pushes it to the [Community Repository](https://community.chocolatey.org/packages/viridian-manager) with the repository secret `CHOCOLATEY_API_KEY` (the API key of the package's Chocolatey account); without the secret it only warns.
+  - Every pushed version goes through Chocolatey's automatic checks (validator, verifier, VirusTotal), and until the package is trusted a moderator reviews it too, which can take days. The version appears on the site once approved. A version can't be pushed twice; a broken package is fixed with a new release.
 - **Dependencies:** the workflow's actions are pinned by commit SHA, and Dependabot proposes updates monthly.
 
 ## Source
@@ -40,6 +46,7 @@ No Visual Studio or .NET SDK is needed. `build.ps1` runs the C# compiler that sh
 | `src/DarkControls.cs` | Buttons, check boxes and menus drawn readable on dark surfaces; the one-line text prompt |
 | `src/Settings.cs` | What the app remembers between runs (`settings.ini`) |
 | `src/Brand.cs` | Product name, the falconea palette (and its high-contrast replacement), icon, logo, title bar colour |
+| `choco/` | The Chocolatey package: `viridian-manager.nuspec`, install and uninstall scripts, `VERIFICATION.txt` template, `pack.ps1`, the gallery icon |
 
 ## How it works
 

@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Chocolatey package for fvirmgr.exe. choco\pack.ps1 makes it, with the version from VERSION. -->
+<package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
+  <metadata>
+    <id>viridian-manager</id>
+    <version>0.0.0</version>
+    <title>falconea Viridian Manager</title>
+    <authors>falconea</authors>
+    <owners>falconea</owners>
+    <copyright>Copyright (c) 2026 falconea</copyright>
+    <projectUrl>https://github.com/falconea-research/viridian-manager</projectUrl>
+    <projectSourceUrl>https://github.com/falconea-research/viridian-manager</projectSourceUrl>
+    <packageSourceUrl>https://github.com/falconea-research/viridian-manager/tree/main/choco</packageSourceUrl>
+    <docsUrl>https://github.com/falconea-research/viridian-manager#readme</docsUrl>
+    <bugTrackerUrl>https://github.com/falconea-research/viridian-manager/issues</bugTrackerUrl>
+    <releaseNotes>https://github.com/falconea-research/viridian-manager/releases</releaseNotes>
+    <licenseUrl>https://github.com/falconea-research/viridian-manager/blob/main/LICENSE</licenseUrl>
+    <requireLicenseAcceptance>false</requireLicenseAcceptance>
+    <iconUrl>https://cdn.jsdelivr.net/gh/falconea-research/viridian-manager@main/choco/icon.png</iconUrl>
+    <tags>hyper-v vm virtual-machine console vmconnect checkpoints admin foss</tags>
+    <summary>All your Hyper-V virtual machines in one window: their consoles side by side, with power and checkpoint actions.</summary>
+    <description><![CDATA[A lightweight console manager for Hyper-V: a list of VMs on the left, their consoles on the right, side by side if you like, with power and checkpoint actions a right-click away.
+
+## Features
+
+- **Every console in one window.** Consoles stay connected in the background, so switching between VMs is instant.
+- **Split view:** tile any number of consoles in a grid.
+- **Full screen and enhanced sessions**, as in vmconnect.
+- **Power actions:** start, shut down, restart, save, pause, turn off, reset.
+- **Checkpoints:** take, apply, rename and delete them, from a menu or in a tree.
+- **Several VMs at once:** start, shut down, save, turn off or checkpoint a selection together.
+- **Remote hosts**, also as another Windows account.
+- **Type clipboard:** types text into the VM as keystrokes, at login screens and in Linux consoles too.
+- **Resilient consoles** that reconnect after a guest reboot or a network hiccup.
+
+## Usage
+
+Start it from the Start menu (*falconea Viridian Manager*), or from a command line:
+
+```
+fvirmgr              # Hyper-V on this computer
+fvirmgr HV-HOST01    # a remote Hyper-V host
+```
+
+## Requirements
+
+- Windows 10 or 11, or Windows Server 2016 or later. .NET Framework 4.x and the Remote Desktop client are part of Windows.
+- An account that is an administrator or a member of Hyper-V Administrators on the Hyper-V host.
+
+## Notes
+
+- The package contains the single `fvirmgr.exe` from the project's GitHub release. It isn't code-signed.
+- Settings are kept in `%APPDATA%\falconea\Viridian Manager\settings.ini`; uninstalling leaves them.
+- This is an independent project, not affiliated with, endorsed by or sponsored by Microsoft. Microsoft, Windows and Hyper-V are trademarks of the Microsoft group of companies.
+]]></description>
+  </metadata>
+  <files>
+    <file src="tools\**" target="tools" />
+  </files>
+</package>

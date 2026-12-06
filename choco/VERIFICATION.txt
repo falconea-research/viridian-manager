@@ -1,0 +1,27 @@
+VERIFICATION
+Verification is intended to assist the Chocolatey moderators and community
+in verifying that this package's contents are trustworthy.
+
+tools\fvirmgr.exe is the fvirmgr.exe attached to the project's GitHub release
+{TAG}. Both come from the same GitHub Actions run, which built the exe from
+that tag's source (.github/workflows/build.yml):
+
+  https://github.com/falconea-research/viridian-manager/releases/tag/{TAG}
+
+To check it:
+
+1. Download the release's exe:
+   https://github.com/falconea-research/viridian-manager/releases/download/{TAG}/fvirmgr.exe
+
+2. Get its SHA-256 checksum, and that of tools\fvirmgr.exe in this package:
+   Get-FileHash fvirmgr.exe -Algorithm SHA256
+   (or: checksum -t sha256 -f fvirmgr.exe)
+
+3. Both must be:
+   SHA256: {SHA256}
+
+   The release also publishes this checksum as fvirmgr.exe.sha256.
+
+tools\LICENSE.txt and tools\NOTICE.txt are the project's LICENSE and NOTICE:
+  https://github.com/falconea-research/viridian-manager/blob/{TAG}/LICENSE
+  https://github.com/falconea-research/viridian-manager/blob/{TAG}/NOTICE
